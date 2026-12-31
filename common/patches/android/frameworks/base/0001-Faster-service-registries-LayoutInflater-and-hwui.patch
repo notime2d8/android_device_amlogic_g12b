@@ -1,0 +1,434 @@
+# Project: frameworks/base
+# Group: perf
+# Label: HashMap service registries, direct view creation in LayoutInflater, hwui compiled for speed (-O3), hwui GPU cache tunable by debug.hwui.* props, boot-time trace logging off (losrock / GammaOS)
+# Source: losrock patches (Miyoo Flip), trimmed to the parts that fit the Max 3 Pro
+# Files:
+#   core/java/android/app/SystemServiceRegistry.java
+#   core/java/android/util/TimingsTraceLog.java
+#   core/java/android/view/LayoutInflater.java
+#   core/java/com/android/internal/os/ZygoteInit.java
+#   core/java/com/android/server/LocalServices.java
+#   libs/hwui/Android.bp
+#   libs/hwui/MemoryPolicy.cpp
+#
+
+diff --git a/core/java/android/app/SystemServiceRegistry.java b/core/java/android/app/SystemServiceRegistry.java
+index cc0e7b5..a692352 100644
+--- a/core/java/android/app/SystemServiceRegistry.java
++++ b/core/java/android/app/SystemServiceRegistry.java
+@@ -295,7 +295,6 @@ import android.telephony.MmsManager;
+ import android.telephony.TelephonyFrameworkInitializer;
+ import android.telephony.TelephonyRegistryManager;
+ import android.transparency.BinaryTransparencyManager;
+-import android.util.ArrayMap;
+ import android.util.Log;
+ import android.util.Slog;
+ import android.uwb.UwbFrameworkInitializer;
+@@ -336,6 +335,7 @@ import com.android.internal.telecom.TelecomDependencies;
+ import com.android.internal.util.Preconditions;
+ import com.android.modules.utils.ravenwood.RavenwoodHelper;
+ 
++import java.util.HashMap;
+ import java.util.Map;
+ import java.util.Objects;
+ 
+@@ -370,11 +370,11 @@ public final class SystemServiceRegistry {
+     // Service registry information.
+     // This information is never changed once static initialization has completed.
+     private static final Map<Class<?>, String> SYSTEM_SERVICE_NAMES =
+-            new ArrayMap<Class<?>, String>();
++            new HashMap<Class<?>, String>();
+     private static final Map<String, ServiceFetcher<?>> SYSTEM_SERVICE_FETCHERS =
+-            new ArrayMap<String, ServiceFetcher<?>>();
+-    private static final Map<String, String> SYSTEM_SERVICE_CLASS_NAMES = new ArrayMap<>();
+-
++            new HashMap<String, ServiceFetcher<?>>();
++    private static final Map<String, String> SYSTEM_SERVICE_CLASS_NAMES = new HashMap<>();
++
+     private static int sServiceCacheSize;
+ 
+     private static volatile boolean sInitializing;
+diff --git a/core/java/android/util/TimingsTraceLog.java b/core/java/android/util/TimingsTraceLog.java
+index b4f4729..9c3a02a 100644
+--- a/core/java/android/util/TimingsTraceLog.java
++++ b/core/java/android/util/TimingsTraceLog.java
+@@ -37,7 +37,7 @@ import java.util.List;
+ @android.ravenwood.annotation.RavenwoodKeepWholeClass
+ public class TimingsTraceLog {
+     // Debug boot time for every step if it's non-user build.
+-    private static final boolean DEBUG_BOOT_TIME = !Build.IS_USER;
++    private static final boolean DEBUG_BOOT_TIME = false;
+ 
+     // Maximum number of nested calls that are stored
+     private static final int MAX_NESTED_CALLS = 10;
+diff --git a/core/java/android/view/LayoutInflater.java b/core/java/android/view/LayoutInflater.java
+index f91ef74..3bb76b8 100644
+--- a/core/java/android/view/LayoutInflater.java
++++ b/core/java/android/view/LayoutInflater.java
+@@ -689,67 +689,75 @@ public abstract class LayoutInflater {
+             throws ClassNotFoundException, InflateException {
+         Objects.requireNonNull(viewContext);
+         Objects.requireNonNull(name);
+-        Constructor<? extends View> constructor = sConstructorMap.get(name);
+-        if (constructor != null && !verifyClassLoader(constructor)) {
+-            constructor = null;
+-            sConstructorMap.remove(name);
+-        }
++        String prefixedName = prefix != null ? (prefix + name) : name;
+         Class<? extends View> clazz = null;
+ 
+         try {
+             Trace.traceBegin(Trace.TRACE_TAG_VIEW, name);
+ 
+-            if (constructor == null) {
+-                // Class not found in the cache, see if it's real, and try to add it
+-                clazz = Class.forName(prefix != null ? (prefix + name) : name, false,
+-                        mContext.getClassLoader()).asSubclass(View.class);
+-
+-                if (mFilter != null && clazz != null) {
+-                    boolean allowed = mFilter.onLoadClass(clazz);
+-                    if (!allowed) {
+-                        failNotAllowed(name, prefix, viewContext, attrs);
+-                    }
++            // Opportunistically create view directly instead of using reflection
++            View view = tryCreateViewDirect(prefixedName, viewContext, attrs);
++            if (view == null) {
++                Constructor<? extends View> constructor = sConstructorMap.get(name);
++                if (constructor != null && !verifyClassLoader(constructor)) {
++                    constructor = null;
++                    sConstructorMap.remove(name);
+                 }
+-                constructor = clazz.getConstructor(mConstructorSignature);
+-                constructor.setAccessible(true);
+-                sConstructorMap.put(name, constructor);
+-            } else {
+-                // If we have a filter, apply it to cached constructor
+-                if (mFilter != null) {
+-                    // Have we seen this name before?
+-                    Boolean allowedState = mFilterMap.get(name);
+-                    if (allowedState == null) {
+-                        // New class -- remember whether it is allowed
+-                        clazz = Class.forName(prefix != null ? (prefix + name) : name, false,
+-                                mContext.getClassLoader()).asSubclass(View.class);
+-
+-                        boolean allowed = clazz != null && mFilter.onLoadClass(clazz);
+-                        mFilterMap.put(name, allowed);
++
++                if (constructor == null) {
++                    // Class not found in the cache, see if it's real, and try to add it
++                    clazz = Class.forName(prefixedName, false,
++                            mContext.getClassLoader()).asSubclass(View.class);
++
++                    if (mFilter != null && clazz != null) {
++                        boolean allowed = mFilter.onLoadClass(clazz);
+                         if (!allowed) {
+                             failNotAllowed(name, prefix, viewContext, attrs);
+                         }
+-                    } else if (allowedState.equals(Boolean.FALSE)) {
+-                        failNotAllowed(name, prefix, viewContext, attrs);
++                    }
++                    constructor = clazz.getConstructor(mConstructorSignature);
++                    constructor.setAccessible(true);
++                    sConstructorMap.put(name, constructor);
++                } else {
++                    // If we have a filter, apply it to cached constructor
++                    if (mFilter != null) {
++                        // Have we seen this name before?
++                        Boolean allowedState = mFilterMap.get(name);
++                        if (allowedState == null) {
++                            // New class -- remember whether it is allowed
++                            clazz = Class.forName(prefixedName, false,
++                                    mContext.getClassLoader()).asSubclass(View.class);
++
++                            boolean allowed = clazz != null && mFilter.onLoadClass(clazz);
++                            mFilterMap.put(name, allowed);
++                            if (!allowed) {
++                                failNotAllowed(name, prefix, viewContext, attrs);
++                            }
++                        } else if (allowedState.equals(Boolean.FALSE)) {
++                            failNotAllowed(name, prefix, viewContext, attrs);
++                        }
+                     }
+                 }
+-            }
+ 
+-            Object lastContext = mConstructorArgs[0];
+-            mConstructorArgs[0] = viewContext;
+-            Object[] args = mConstructorArgs;
+-            args[1] = attrs;
++                Object lastContext = mConstructorArgs[0];
++                mConstructorArgs[0] = viewContext;
++                Object[] args = mConstructorArgs;
++                args[1] = attrs;
+ 
+-            try {
+-                final View view = constructor.newInstance(args);
+-                if (view instanceof ViewStub) {
+-                    // Use the same context when inflating ViewStub later.
+-                    final ViewStub viewStub = (ViewStub) view;
+-                    viewStub.setLayoutInflater(cloneInContext((Context) args[0]));
++                try {
++                    view = constructor.newInstance(args);
++                } finally {
++                    mConstructorArgs[0] = lastContext;
+                 }
+-                return view;
+-            } finally {
+-                mConstructorArgs[0] = lastContext;
+             }
++
++            if (view instanceof ViewStub) {
++                // Use the same context when inflating ViewStub later.
++                final ViewStub viewStub = (ViewStub) view;
++                viewStub.setLayoutInflater(cloneInContext((Context) viewContext));
++            }
++
++            return view;
+         } catch (NoSuchMethodException e) {
+             final InflateException ie = new InflateException(
+                     getParserStateDescription(viewContext, attrs)
+@@ -1244,4 +1252,121 @@ public abstract class LayoutInflater {
+             }
+         }
+     }
++
++    // Some of the views included here are deprecated, but apps still use them.
++    @SuppressWarnings("deprecation")
++    private static View tryCreateViewDirect(String name, Context context, AttributeSet attributeSet) {
++        // This contains all the framework views used in a set of 113 real-world apps, sorted by
++        // number of occurrences. While views with only 1 occurrence are unlikely to be worth
++        // optimizing, it doesn't hurt to include them because switch-case is compiled into a table
++        // lookup after calling String#hashCode().
++        switch (name) {
++            case "android.widget.LinearLayout": // 13486 occurrences
++                return new android.widget.LinearLayout(context, attributeSet);
++            case "android.widget.View": // 6930 occurrences
++            case "android.webkit.View": // 63 occurrences
++            case "android.view.View": // 63 occurrences
++            case "android.app.View": // 62 occurrences
++                return new android.view.View(context, attributeSet);
++            case "android.widget.FrameLayout": // 6447 occurrences
++                return new android.widget.FrameLayout(context, attributeSet);
++            case "android.widget.ViewStub": // 5613 occurrences
++            case "android.view.ViewStub": // 228 occurrences
++            case "android.app.ViewStub": // 227 occurrences
++            case "android.webkit.ViewStub": // 226 occurrences
++                return new android.view.ViewStub(context, attributeSet);
++            case "android.widget.TextView": // 4722 occurrences
++                return new android.widget.TextView(context, attributeSet);
++            case "android.widget.ImageView": // 3044 occurrences
++                return new android.widget.ImageView(context, attributeSet);
++            case "android.widget.RelativeLayout": // 2665 occurrences
++                return new android.widget.RelativeLayout(context, attributeSet);
++            case "android.widget.Space": // 1694 occurrences
++                return new android.widget.Space(context, attributeSet);
++            case "android.widget.ProgressBar": // 770 occurrences
++                return new android.widget.ProgressBar(context, attributeSet);
++            case "android.widget.Button": // 382 occurrences
++                return new android.widget.Button(context, attributeSet);
++            case "android.widget.ImageButton": // 265 occurrences
++                return new android.widget.ImageButton(context, attributeSet);
++            case "android.widget.Switch": // 145 occurrences
++                return new android.widget.Switch(context, attributeSet);
++            case "android.widget.DateTimeView": // 117 occurrences
++                return new android.widget.DateTimeView(context, attributeSet);
++            case "android.widget.Toolbar": // 86 occurrences
++                return new android.widget.Toolbar(context, attributeSet);
++            case "android.widget.HorizontalScrollView": // 68 occurrences
++                return new android.widget.HorizontalScrollView(context, attributeSet);
++            case "android.widget.ScrollView": // 67 occurrences
++                return new android.widget.ScrollView(context, attributeSet);
++            case "android.widget.NotificationHeaderView": // 65 occurrences
++            case "android.webkit.NotificationHeaderView": // 65 occurrences
++            case "android.view.NotificationHeaderView": // 65 occurrences
++            case "android.app.NotificationHeaderView": // 65 occurrences
++                return new android.view.NotificationHeaderView(context, attributeSet);
++            case "android.widget.ListView": // 58 occurrences
++                return new android.widget.ListView(context, attributeSet);
++            case "android.widget.QuickContactBadge": // 50 occurrences
++                return new android.widget.QuickContactBadge(context, attributeSet);
++            case "android.widget.SeekBar": // 40 occurrences
++                return new android.widget.SeekBar(context, attributeSet);
++            case "android.widget.CheckBox": // 38 occurrences
++                return new android.widget.CheckBox(context, attributeSet);
++            case "android.widget.GridLayout": // 16 occurrences
++                return new android.widget.GridLayout(context, attributeSet);
++            case "android.widget.TableRow": // 15 occurrences
++                return new android.widget.TableRow(context, attributeSet);
++            case "android.widget.RadioGroup": // 15 occurrences
++                return new android.widget.RadioGroup(context, attributeSet);
++            case "android.widget.Chronometer": // 15 occurrences
++                return new android.widget.Chronometer(context, attributeSet);
++            case "android.widget.ViewFlipper": // 13 occurrences
++                return new android.widget.ViewFlipper(context, attributeSet);
++            case "android.widget.Spinner": // 9 occurrences
++                return new android.widget.Spinner(context, attributeSet);
++            case "android.widget.ViewSwitcher": // 8 occurrences
++                return new android.widget.ViewSwitcher(context, attributeSet);
++            case "android.widget.TextSwitcher": // 8 occurrences
++                return new android.widget.TextSwitcher(context, attributeSet);
++            case "android.widget.SurfaceView": // 8 occurrences
++            case "android.webkit.SurfaceView": // 1 occurrence
++            case "android.view.SurfaceView": // 1 occurrence
++            case "android.app.SurfaceView": // 1 occurrence
++                return new android.view.SurfaceView(context, attributeSet);
++            case "android.widget.CheckedTextView": // 8 occurrences
++                return new android.widget.CheckedTextView(context, attributeSet);
++            case "android.preference.PreferenceFrameLayout": // 8 occurrences
++                return new android.preference.PreferenceFrameLayout(context, attributeSet);
++            case "android.widget.TwoLineListItem": // 7 occurrences
++                return new android.widget.TwoLineListItem(context, attributeSet);
++            case "android.widget.TableLayout": // 5 occurrences
++                return new android.widget.TableLayout(context, attributeSet);
++            case "android.widget.EditText": // 5 occurrences
++                return new android.widget.EditText(context, attributeSet);
++            case "android.widget.TabWidget": // 3 occurrences
++                return new android.widget.TabWidget(context, attributeSet);
++            case "android.widget.TabHost": // 3 occurrences
++                return new android.widget.TabHost(context, attributeSet);
++            case "android.widget.ZoomButton": // 2 occurrences
++                return new android.widget.ZoomButton(context, attributeSet);
++            case "android.widget.TextureView": // 2 occurrences
++            case "android.webkit.TextureView": // 2 occurrences
++            case "android.app.TextureView": // 2 occurrences
++            case "android.view.TextureView": // 2 occurrences
++                return new android.view.TextureView(context, attributeSet);
++            case "android.widget.ExpandableListView": // 2 occurrences
++                return new android.widget.ExpandableListView(context, attributeSet);
++            case "android.widget.ViewAnimator": // 1 occurrence
++                return new android.widget.ViewAnimator(context, attributeSet);
++            case "android.widget.TextClock": // 1 occurrence
++                return new android.widget.TextClock(context, attributeSet);
++            case "android.widget.AutoCompleteTextView": // 1 occurrence
++                return new android.widget.AutoCompleteTextView(context, attributeSet);
++            case "android.widget.WebView": // 1 occurrence
++            case "android.webkit.WebView": // 1 occurrence
++                return new android.webkit.WebView(context, attributeSet);
++        }
++
++        return null;
++    }
+ }
+diff --git a/core/java/com/android/internal/os/ZygoteInit.java b/core/java/com/android/internal/os/ZygoteInit.java
+index ccd664d..79a8f3f 100644
+--- a/core/java/com/android/internal/os/ZygoteInit.java
++++ b/core/java/com/android/internal/os/ZygoteInit.java
+@@ -92,7 +92,7 @@ public class ZygoteInit {
+ 
+     private static final String TAG = "Zygote";
+ 
+-    private static final boolean LOGGING_DEBUG = Log.isLoggable(TAG, Log.DEBUG);
++    private static final boolean LOGGING_DEBUG = false;
+ 
+     private static final String PROPERTY_DISABLE_GRAPHICS_DRIVER_PRELOADING =
+             "ro.zygote.disable_gl_preload";
+diff --git a/core/java/com/android/server/LocalServices.java b/core/java/com/android/server/LocalServices.java
+index 9c0fe03..9c15596 100644
+--- a/core/java/com/android/server/LocalServices.java
++++ b/core/java/com/android/server/LocalServices.java
+@@ -18,7 +18,7 @@ package com.android.server;
+ 
+ import com.android.internal.annotations.VisibleForTesting;
+ 
+-import android.util.ArrayMap;
++import java.util.HashMap;
+ 
+ /**
+  * This class is used in a similar way as ServiceManager, except the services registered here
+@@ -33,9 +33,8 @@ import android.util.ArrayMap;
+ public final class LocalServices {
+     private LocalServices() {}
+ 
+-    private static final ArrayMap<Class<?>, Object> sLocalServiceObjects =
+-            new ArrayMap<Class<?>, Object>();
+-
++    private static final HashMap<Class<?>, Object> sLocalServiceObjects =
++            new HashMap<Class<?>, Object>();
+     /**
+      * Returns a local service instance that implements the specified interface.
+      *
+diff --git a/libs/hwui/Android.bp b/libs/hwui/Android.bp
+index e0a9407..74e9c8c 100644
+--- a/libs/hwui/Android.bp
++++ b/libs/hwui/Android.bp
+@@ -55,7 +55,7 @@ cc_defaults {
+         "hwui_static_deps",
+         "skia_deps",
+         //"hwui_bugreport_font_cache_usage",
+-        //"hwui_compile_for_perf",
++       "hwui_compile_for_perf",
+         "hwui_lto",
+         "no_bti",
+     ],
+@@ -187,9 +187,7 @@ cc_defaults {
+     name: "hwui_compile_for_perf",
+     // TODO: Non-arm?
+     cflags: [
+-        "-fno-omit-frame-pointer",
+-        "-marm",
+-        "-mapcs",
++        "-O3",
+     ],
+ }
+ 
+diff --git a/libs/hwui/MemoryPolicy.cpp b/libs/hwui/MemoryPolicy.cpp
+index 21f4ca7..90120a5 100644
+--- a/libs/hwui/MemoryPolicy.cpp
++++ b/libs/hwui/MemoryPolicy.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include <android-base/properties.h>
+ 
++#include <cstdlib>
+ #include <optional>
+ #include <string_view>
+ 
+@@ -48,13 +49,37 @@ constexpr static MemoryPolicy sExtremeLowRam{
+         .releaseContextOnStoppedOnly = true,
+ };
+ 
++// Rockchip: the default policy's GPU resource cache can be raised per device
++// (e.g. debug.hwui.surface_size_multiplier=144.0, i.e. 36 screens instead of
++// 12, and debug.hwui.background_retention_percent=1.5) on boards with plenty
++// of RAM, so apps re-upload textures less often. Unset = AOSP defaults.
++static float floatProperty(const char* name, float defaultValue) {
++    const std::string value = base::GetProperty(name, "");
++    if (value.empty()) return defaultValue;
++    char* end = nullptr;
++    const float parsed = std::strtof(value.c_str(), &end);
++    return (end != value.c_str() && parsed > 0.0f) ? parsed : defaultValue;
++}
++
++static const MemoryPolicy& defaultMemoryPolicy() {
++    static const MemoryPolicy policy = [] {
++        MemoryPolicy p = sDefaultMemoryPolicy;
++        p.surfaceSizeMultiplier =
++                floatProperty("debug.hwui.surface_size_multiplier", p.surfaceSizeMultiplier);
++        p.backgroundRetentionPercent = floatProperty("debug.hwui.background_retention_percent",
++                                                     p.backgroundRetentionPercent);
++        return p;
++    }();
++    return policy;
++}
++
+ const MemoryPolicy& loadMemoryPolicy() {
+     if (Properties::isSystemOrPersistent) {
+         return sPersistentOrSystemPolicy;
+     }
+     std::string memoryPolicy = base::GetProperty(PROPERTY_MEMORY_POLICY, "");
+     if (memoryPolicy == "default") {
+-        return sDefaultMemoryPolicy;
++        return defaultMemoryPolicy();
+     }
+     if (memoryPolicy == "lowram") {
+         return sLowRamPolicy;
+@@ -66,7 +91,7 @@ const MemoryPolicy& loadMemoryPolicy() {
+     if (Properties::isLowRam) {
+         return sLowRamPolicy;
+     }
+-    return sDefaultMemoryPolicy;
++    return defaultMemoryPolicy();
+ }
+ 
+ }  // namespace android::uirenderer
+\ No newline at end of file

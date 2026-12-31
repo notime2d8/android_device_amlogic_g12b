@@ -1,0 +1,56 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] Input: rk805-pwrkey: register the power key wake IRQ
+
+The driver marks the power key wake-capable but does not attach a wake
+IRQ or enable IRQ wake on suspend. Attach the falling-edge (key press)
+IRQ with the PM wakeirq helper so suspend arms it and regmap-irq
+propagates the wake request to the PMIC interrupt. Clean up the wake
+IRQ and wakeup source on removal, and propagate setup errors.
+
+This supplies the Linux wake routing; firmware deep-suspend wake
+support still needs validation on the Max 3 Pro.
+
+---
+diff --git a/drivers/input/misc/rk805-pwrkey.c b/drivers/input/misc/rk805-pwrkey.c
+index 76873aa00..901a8276a 100644
+--- a/drivers/input/misc/rk805-pwrkey.c
++++ b/drivers/input/misc/rk805-pwrkey.c
+@@ -14,6 +14,7 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_wakeirq.h>
+ 
+ static irqreturn_t pwrkey_fall_irq(int irq, void *_pwr)
+ {
+@@ -85,13 +86,29 @@ static int rk805_pwrkey_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	platform_set_drvdata(pdev, pwr);
+-	device_init_wakeup(&pdev->dev, true);
++	err = device_init_wakeup(&pdev->dev, true);
++	if (err)
++		return err;
++
++	/* Propagate power-key wake through regmap-irq to the PMIC's IRQ. */
++	err = dev_pm_set_wake_irq(&pdev->dev, fall_irq);
++	if (err) {
++		device_init_wakeup(&pdev->dev, false);
++		return dev_err_probe(&pdev->dev, err, "Can't register wake irq\n");
++	}
+ 
+ 	return 0;
+ }
+ 
++static void rk805_pwrkey_remove(struct platform_device *pdev)
++{
++	dev_pm_clear_wake_irq(&pdev->dev);
++	device_init_wakeup(&pdev->dev, false);
++}
++
+ static struct platform_driver rk805_pwrkey_driver = {
+ 	.probe	= rk805_pwrkey_probe,
++	.remove	= rk805_pwrkey_remove,
+ 	.driver	= {
+ 		.name = "rk805-pwrkey",
+ 	},

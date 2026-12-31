@@ -1,0 +1,137 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] mmc: meson-gx: fail a command the controller never answers
+
+If the controller never raises an interrupt for a command, its caller waits forever. Add a
+software timeout, 1 s after the hardware one, that fails the command with -ETIMEDOUT.
+
+From Libre Computer linux-6.18.y-lc-20261109 (78e686f66b91), with one
+change: commands without data use the R1b busy timeout from patch 0064, so a long erase is not
+cut off.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/mmc/host/meson-gx-mmc.c | 55 +++++++++++++++++++++++++++++++++
+ 1 file changed, 55 insertions(+)
+
+diff --git a/drivers/mmc/host/meson-gx-mmc.c b/drivers/mmc/host/meson-gx-mmc.c
+index 271be4e12..342e65058 100644
+--- a/drivers/mmc/host/meson-gx-mmc.c
++++ b/drivers/mmc/host/meson-gx-mmc.c
+@@ -188,6 +188,8 @@ MODULE_PARM_DESC(hs400_enable,
+ #define SD_EMMC_CMD_TIMEOUT 1024 /* in ms */
+ #define SD_EMMC_CMD_TIMEOUT_DATA 4096 /* in ms */
+ #define SD_EMMC_CMD_TIMEOUT_MAX 32768 /* in ms, 2^15: limit of CMD_CFG_TIMEOUT_MASK */
++/* software timeout = the command's hardware timeout + this */
++#define SD_EMMC_REQ_TIMEOUT_MARGIN 1000 /* in ms */
+ #define SD_EMMC_CFG_CMD_GAP 16 /* in clock cycles */
+ #define SD_EMMC_DESC_BUF_LEN PAGE_SIZE
+ 
+@@ -240,6 +242,10 @@ struct meson_host {
+ 	struct	mmc_host	*mmc;
+ 	struct	mmc_command	*cmd;
+ 
++	/* software timeout for a command the controller never answers */
++	struct delayed_work req_timeout;
++	unsigned long req_deadline;	/* jiffies */
++
+ 	void __iomem *regs;
+ 	struct clk *mux_clk;
+ 	struct clk *mmc_clk;
+@@ -1366,6 +1372,7 @@ static void meson_mmc_request_done(struct mmc_host *mmc,
+ {
+ 	struct meson_host *host = mmc_priv(mmc);
+ 
++	cancel_delayed_work(&host->req_timeout);
+ 	host->cmd = NULL;
+ 	if (host->needs_pre_post_req)
+ 		meson_mmc_post_req(mmc, mrq, 0);
+@@ -1505,12 +1512,28 @@ static void meson_mmc_start_cmd(struct mmc_host *mmc, struct mmc_command *cmd)
+ 	struct mmc_data *data = cmd->data;
+ 	u32 cmd_cfg = 0, cmd_data = 0;
+ 	unsigned int xfer_bytes = 0;
++	unsigned long wait;
+ 
+ 	/* Setup descriptors */
+ 	dma_rmb();
+ 
+ 	host->cmd = cmd;
+ 
++	/*
++	 * The controller normally ends every command with an interrupt, a
++	 * timeout included. If it never raises one, nothing would complete
++	 * the request and its caller (mmc_rescan, a block queue) would wait
++	 * forever: meson_mmc_req_timeout() fails it after the hardware
++	 * timeout plus a margin. For a command without data that is the R1b
++	 * busy timeout the controller is given (up to 32 s for an erase or a
++	 * cache flush), not the 1 s default.
++	 */
++	wait = msecs_to_jiffies((data ? meson_mmc_get_timeout_msecs(data) :
++				 meson_mmc_get_cmd_timeout_msecs(cmd)) +
++				SD_EMMC_REQ_TIMEOUT_MARGIN);
++	host->req_deadline = jiffies + wait;
++	mod_delayed_work(system_wq, &host->req_timeout, wait);
++
+ 	cmd_cfg |= FIELD_PREP(CMD_CFG_CMD_INDEX_MASK, cmd->opcode);
+ 	cmd_cfg |= CMD_CFG_OWNER;  /* owned by CPU */
+ 
+@@ -1744,6 +1767,34 @@ static int meson_mmc_wait_desc_stop(struct meson_host *host)
+ 				  100, 5000);
+ }
+ 
++/*
++ * Software timeout, armed per command by meson_mmc_start_cmd(). With the IRQ
++ * disabled (which waits for a running hard handler and IRQ thread) no other
++ * path can complete the request, so a command still pending past its
++ * deadline is stopped and failed -ETIMEDOUT. A command that completed, or a
++ * newer one with a later deadline, is left alone.
++ */
++static void meson_mmc_req_timeout(struct work_struct *work)
++{
++	struct meson_host *host = container_of(to_delayed_work(work),
++					       struct meson_host, req_timeout);
++	struct mmc_command *cmd;
++
++	disable_irq(host->irq);
++	cmd = host->cmd;
++	if (cmd && time_after_eq(jiffies, host->req_deadline)) {
++		dev_err(host->dev,
++			"CMD%u: no interrupt from the controller, timing out (status 0x%08x)\n",
++			cmd->opcode, readl(host->regs + SD_EMMC_STATUS));
++		writel(0, host->regs + SD_EMMC_START);	/* stop the descriptor */
++		meson_mmc_wait_desc_stop(host);
++		writel(IRQ_EN_MASK, host->regs + SD_EMMC_STATUS);	/* ack */
++		cmd->error = -ETIMEDOUT;
++		meson_mmc_request_done(host->mmc, cmd->mrq);
++	}
++	enable_irq(host->irq);
++}
++
+ static irqreturn_t meson_mmc_irq_thread(int irq, void *dev_id)
+ {
+ 	struct meson_host *host = dev_id;
+@@ -2253,6 +2304,8 @@ static int meson_mmc_probe(struct platform_device *pdev)
+ 	writel(IRQ_EN_MASK, host->regs + SD_EMMC_STATUS);
+ 	writel(IRQ_EN_MASK, host->regs + SD_EMMC_IRQ_EN);
+ 
++	INIT_DELAYED_WORK(&host->req_timeout, meson_mmc_req_timeout);
++
+ 	ret = request_threaded_irq(host->irq, meson_mmc_irq,
+ 				   meson_mmc_irq_thread, IRQF_ONESHOT,
+ 				   dev_name(&pdev->dev), host);
+@@ -2336,6 +2389,7 @@ static int meson_mmc_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ err_free_irq:
++	cancel_delayed_work_sync(&host->req_timeout);
+ 	free_irq(host->irq, host);
+ err_init_clk:
+ 	clk_disable_unprepare(host->mmc_clk);
+@@ -2347,6 +2401,7 @@ static void meson_mmc_remove(struct platform_device *pdev)
+ 	struct meson_host *host = dev_get_drvdata(&pdev->dev);
+ 
+ 	mmc_remove_host(host->mmc);
++	cancel_delayed_work_sync(&host->req_timeout);
+ 
+ 	/* disable interrupts */
+ 	writel(0, host->regs + SD_EMMC_IRQ_EN);

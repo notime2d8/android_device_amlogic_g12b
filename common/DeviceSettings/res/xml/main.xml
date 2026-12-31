@@ -1,0 +1,188 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright (C) 2014-2016 The OmniROM Project
+
+     Licensed under the Apache License, Version 2.0 (the "License");
+     you may not use this file except in compliance with the License.
+     You may obtain a copy of the License at
+
+          http://www.apache.org/licenses/LICENSE-2.0
+
+     Unless required by applicable law or agreed to in writing, software
+     distributed under the License is distributed on an "AS IS" BASIS,
+     WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+     See the License for the specific language governing permissions and
+     limitations under the License.
+-->
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    <PreferenceCategory
+        android:title="@string/category_profile">
+
+    <ListPreference
+        android:key="perf_profile"
+        android:title="@string/perf_profile_title"
+        android:dialogTitle="@string/perf_profile_title"
+        android:entries="@array/perf_profile_entries"
+        android:entryValues="@array/perf_profile_values"
+        android:persistent="false" />
+
+    <SwitchPreferenceCompat
+        android:key="status_overlay"
+        android:title="@string/status_overlay_title"
+        android:summary="@string/status_overlay_summary"
+        android:defaultValue="false" />
+
+    <Preference
+        android:key="status_overlay_items"
+        android:dependency="status_overlay"
+        android:title="@string/status_overlay_items_title"
+        android:fragment="org.lineageos.settings.device.StatusOverlaySettings" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="category_cpu"
+        android:title="@string/category_cpu">
+
+    <SwitchPreferenceCompat
+        android:key="top_app_big_cores"
+        android:title="@string/top_app_big_cores_title"
+        android:summary="@string/top_app_big_cores_summary"
+        android:persistent="false" />
+
+    <ListPreference
+        android:key="cpu_governor"
+        android:title="@string/cpu_governor_title"
+        android:persistent="false"
+        android:defaultValue="schedutil" />
+
+    <ListPreference
+        android:key="cpu_max_Freq"
+        android:title="@string/cpu_max_freq_title"
+        android:persistent="false" />
+
+    <SwitchPreferenceCompat
+        android:key="cpu_overclock"
+        android:title="@string/cpu_overclock_title"
+        android:persistent="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:title="@string/category_gpu">
+
+    <ListPreference
+        android:key="gpu_governor"
+        android:title="@string/gpu_governor_title"
+        android:persistent="false"
+        android:defaultValue="performance" />
+
+    <ListPreference
+        android:key="gpu_max_Freq"
+        android:title="@string/gpu_max_freq_title"
+        android:persistent="false" />
+
+    <ListPreference
+        android:key="gpu_min_Freq"
+        android:title="@string/gpu_min_freq_title"
+        android:persistent="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:title="@string/category_memory">
+
+    <!-- No memory-controller (DDR) frequency settings: the A311D has no
+         DDR devfreq. -->
+
+    <ListPreference
+        android:key="ram_extension"
+        android:title="@string/ram_extension_title"
+        android:entries="@array/ram_extension_entries"
+        android:entryValues="@array/ram_extension_values"
+        android:persistent="false"
+        android:defaultValue="512" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="category_battery"
+        android:title="@string/category_battery">
+
+    <ListPreference
+        android:key="charge_limit"
+        android:title="@string/charge_limit_title"
+        android:dialogTitle="@string/charge_limit_title"
+        android:entries="@array/charge_limit_entries"
+        android:entryValues="@array/charge_limit_values"
+        android:persistent="false"
+        android:defaultValue="off" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="category_controls"
+        android:title="@string/category_controls">
+
+    <SwitchPreferenceCompat
+        android:key="joymouse_enabled"
+        android:title="@string/joymouse_title"
+        android:summary="@string/joymouse_summary"
+        android:persistent="false"
+        android:defaultValue="true" />
+
+    <SeekBarPreference
+        android:key="joymouse_speed"
+        android:dependency="joymouse_enabled"
+        android:title="@string/joymouse_speed_title"
+        android:max="10"
+        app:min="1"
+        app:showSeekBarValue="true"
+        android:persistent="false"
+        android:defaultValue="4" />
+
+    <SeekBarPreference
+        android:key="joymouse_deadzone"
+        android:dependency="joymouse_enabled"
+        android:title="@string/joymouse_deadzone_title"
+        android:summary="@string/joymouse_deadzone_summary"
+        android:max="50"
+        app:min="5"
+        app:showSeekBarValue="true"
+        android:persistent="false"
+        android:defaultValue="28" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="category_audio"
+        android:title="@string/category_audio">
+
+    <SwitchPreferenceCompat
+        android:key="low_latency_audio"
+        android:title="@string/low_latency_audio_title"
+        android:summary="@string/low_latency_audio_summary"
+        android:persistent="false"
+        android:defaultValue="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="category_hdmi"
+        android:title="@string/category_hdmi">
+
+    <Preference
+        android:key="hdmi_settings"
+        android:title="@string/hdmi_settings_title"
+        android:summary="@string/hdmi_settings_summary"
+        android:fragment="org.lineageos.settings.device.HdmiSettings" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        android:key="category_lid"
+        android:title="@string/category_lid">
+
+    <ListPreference
+        android:key="lid_action"
+        android:title="@string/lid_action_title"
+        android:dialogTitle="@string/lid_action_title"
+        android:entries="@array/lid_action_entries"
+        android:entryValues="@array/lid_action_values"
+        android:persistent="false"
+        android:defaultValue="1" />
+    </PreferenceCategory>
+
+</PreferenceScreen>

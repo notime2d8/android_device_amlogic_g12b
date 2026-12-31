@@ -1,0 +1,19 @@
+# The mainline kernel has no ashmem (sys.use_memfd=true), and the platform
+# policy does not set policycap memfd_class, so shared memory regions are
+# memfds labeled <creator>_tmpfs:file. AOSP only allows some of the
+# cross-domain sharing that ashmem fds got for free; add the media/audio pairs
+# seen in permissive mode (NuPlayer playback, SoundPool, FMQs).
+
+# mediaserver (NuPlayer) -> mediaswcodec decoder buffers and message queues.
+allow mediaswcodec mediaserver_tmpfs:file { getattr map read write };
+
+# mediaextractor sample buffers and audioserver track buffers -> NuPlayer.
+allow mediaserver { mediaextractor_tmpfs audioserver_tmpfs }:file { getattr map read write };
+
+# SoundPool: system_server <-> audioserver track memory.
+allow system_server audioserver_tmpfs:file { getattr map read write };
+allow audioserver system_server_tmpfs:file { getattr map read write };
+
+# audioserver hands AudioTrack shared memory to apps of any MLS category
+# (system_server_tmpfs is already mlstrustedobject upstream).
+typeattribute audioserver_tmpfs mlstrustedobject;

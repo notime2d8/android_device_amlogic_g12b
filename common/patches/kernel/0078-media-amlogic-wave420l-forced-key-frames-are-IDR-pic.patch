@@ -1,0 +1,66 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] media: amlogic: wave420l: forced key frames are IDR pictures
+
+From Libre Computer linux-6.18.y-lc-20261109 (78e686f66b91).
+
+A forced key frame was coded as an I picture, which a decoder can't start from. Code it as
+IDR. With PREPEND_SPSPPS_TO_IDR, put VPS/SPS/PPS before every intra picture, not only the
+first.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/platform/amlogic/wave420l/wave420l-enc.c |  9 +++++----
+ drivers/media/platform/amlogic/wave420l/wave420l-hw.c  | 10 +++++++---
+ 2 files changed, 12 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/media/platform/amlogic/wave420l/wave420l-enc.c b/drivers/media/platform/amlogic/wave420l/wave420l-enc.c
+index f503331db..fb27785ba 100644
+--- a/drivers/media/platform/amlogic/wave420l/wave420l-enc.c
++++ b/drivers/media/platform/amlogic/wave420l/wave420l-enc.c
+@@ -1091,12 +1091,13 @@ void wave420l_enc_irq_complete(struct wave420l_instance *inst)
+ 		/*
+ 		 * Copy encoded bitstream from firmware's DMA buffer to the
+ 		 * V4L2 capture buffer (mmap'd by userspace).  On the first
+-		 * frame, prepend the cached VPS+SPS+PPS NAL units from
+-		 * inst->header_nal so the output bitstream is self-
+-		 * contained (KI-092).
++		 * frame, and on each intra picture while PREPEND_SPSPPS_TO_IDR
++		 * is set, prepend the cached VPS+SPS+PPS NAL units from
++		 * inst->header_nal so a decoder can start there (KI-092).
+ 		 */
+ 		{
+-			u32 hdr_len = (inst->sequence == 0) ?
++			u32 hdr_len = (inst->sequence == 0 ||
++				       (inst->prepend_spspps && pic_type == 0)) ?
+ 				      inst->header_nal_len : 0;
+ 			u32 total = hdr_len + enc_bs_size;
+ 			void *dst = vb2_plane_vaddr(&dst_buf->vb2_buf, 0);
+diff --git a/drivers/media/platform/amlogic/wave420l/wave420l-hw.c b/drivers/media/platform/amlogic/wave420l/wave420l-hw.c
+index e47aba019..35f196ca2 100644
+--- a/drivers/media/platform/amlogic/wave420l/wave420l-hw.c
++++ b/drivers/media/platform/amlogic/wave420l/wave420l-hw.c
+@@ -2606,7 +2606,7 @@ int wave420l_hw_start_encode(struct wave420l_instance *inst,
+ 	 * ENC_PIC_PARAM[13:8]  = forcePicQpP
+ 	 * ENC_PIC_PARAM[19:14] = forcePicQpB
+ 	 * ENC_PIC_PARAM[20]    = forcePicTypeEnable
+-	 * ENC_PIC_PARAM[22:21] = forcePicType (0=I, 1=P, 2=B)
++	 * ENC_PIC_PARAM[22:21] = forcePicType (0=I, 1=P, 2=B, 3=IDR)
+ 	 * V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME takes precedence (forces IDR/I).
+ 	 * Per SDK wave4.c:Wave4VpuEncStartOneFrame.
+ 	 *
+@@ -2630,8 +2630,12 @@ int wave420l_hw_start_encode(struct wave420l_instance *inst,
+ 		}
+ 
+ 		if (inst->force_key_frame) {
+-			/* FORCE_KEY_FRAME: force I frame (forcePicType=0=I) */
+-			enc_pic_param |= BIT(20);  /* forcePicTypeEnable, forcePicType=0 (I) */
++			/*
++			 * FORCE_KEY_FRAME: forcePicType=3 is IDR. An I picture
++			 * (0) is not random access, so a decoder cannot start on
++			 * it (from Libre Computer linux-6.18.y-lc-20261109).
++			 */
++			enc_pic_param |= BIT(20) | (3U << 21);
+ 			inst->force_key_frame = false;
+ 		} else {
+ 			switch (inst->force_pic_type) {

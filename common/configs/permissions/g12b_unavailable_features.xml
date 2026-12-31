@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Features declared elsewhere in the build that this handheld doesn't have.
+    Withdrawing them stops the matching services from starting and keeps
+    Play from offering apps that need them.
+
+    android.software.device_lock: device-financing lock (DeviceLockController)
+    android.hardware.touchscreen: no touch panel; the stick mouse (joyMouse)
+        provides android.hardware.faketouch instead
+-->
+<permissions>
+    <unavailable-feature name="android.software.device_lock" />
+    <unavailable-feature name="android.hardware.touchscreen" />
+    <unavailable-feature name="android.hardware.touchscreen.multitouch" />
+    <unavailable-feature name="android.hardware.touchscreen.multitouch.distinct" />
+</permissions>

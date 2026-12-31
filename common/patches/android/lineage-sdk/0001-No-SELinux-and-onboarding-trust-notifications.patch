@@ -1,0 +1,26 @@
+# Project: lineage-sdk
+# Group: lineage
+# Label: No Trust warnings for permissive SELinux / test keys (losrock; upstream dropped the onboarding notification)
+# Source: losrock patches (Miyoo Flip), trimmed to the parts that fit the Max 3 Pro
+# Files:
+#   lineage/lib/main/java/org/lineageos/platform/internal/TrustInterfaceService.java
+#
+diff --git a/lineage/lib/main/java/org/lineageos/platform/internal/TrustInterfaceService.java b/lineage/lib/main/java/org/lineageos/platform/internal/TrustInterfaceService.java
+index 883c44e..474d34d 100644
+--- a/lineage/lib/main/java/org/lineageos/platform/internal/TrustInterfaceService.java
++++ b/lineage/lib/main/java/org/lineageos/platform/internal/TrustInterfaceService.java
+@@ -158,12 +158,12 @@ public class TrustInterfaceService extends LineageSystemService {
+     private void runTestInternal() {
+         int selinuxStatus = getSELinuxStatus();
+         if (selinuxStatus != TrustInterface.TRUST_FEATURE_LEVEL_GOOD) {
+-            postNotificationForFeatureInternal(TrustInterface.TRUST_WARN_SELINUX);
++//            postNotificationForFeatureInternal(TrustInterface.TRUST_WARN_SELINUX);
+         }
+ 
+         int keysStatus = getKeysStatus();
+         if (keysStatus != TrustInterface.TRUST_FEATURE_LEVEL_GOOD) {
+-            postNotificationForFeatureInternal(TrustInterface.TRUST_WARN_PUBLIC_KEY);
++//            postNotificationForFeatureInternal(TrustInterface.TRUST_WARN_PUBLIC_KEY);
+         }
+     }
+ 

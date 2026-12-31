@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.lineageos.stubsetuppartner">
+
+    <application
+        android:label="Setup partner stub"
+        android:allowBackup="false">
+
+        <!-- Answers setupcompat's PartnerConfigHelper. Do not ship together
+             with Google SetupWizard, which owns this authority. -->
+        <provider
+            android:name=".SetupPartnerProvider"
+            android:authorities="com.google.android.setupwizard.partner"
+            android:exported="true" />
+    </application>
+</manifest>

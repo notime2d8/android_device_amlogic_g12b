@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright (C) 2014-2020 The OmniROM Project
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+-->
+<resources>
+    <!-- zram writeback file on /data ("RAM extension"); values match
+         /vendor/etc/fstab.zram.<value> (device/amlogic/common/configs/zram).
+         512 MB is the default on this 2 GB board. -->
+    <string-array name="ram_extension_entries" translatable="false">
+        <item>Off</item>
+        <item>256 MB</item>
+        <item>512 MB</item>
+        <item>1 GB</item>
+        <item>2 GB</item>
+    </string-array>
+    <string-array name="ram_extension_values" translatable="false">
+        <item>none</item>
+        <item>256</item>
+        <item>512</item>
+        <item>1024</item>
+        <item>2048</item>
+    </string-array>
+
+    <!-- Performance profiles; the values are defined in DeviceSettings.PROFILES -->
+    <string-array name="perf_profile_entries" translatable="false">
+        <item>@string/perf_profile_battery</item>
+        <item>@string/perf_profile_balanced</item>
+        <item>@string/perf_profile_performance</item>
+    </string-array>
+    <string-array name="perf_profile_values" translatable="false">
+        <item>battery</item>
+        <item>balanced</item>
+        <item>performance</item>
+    </string-array>
+
+    <!-- LineageOS charging control limit (70-100) -->
+    <string-array name="charge_limit_entries" translatable="false">
+        <item>@string/charge_limit_off</item>
+        <item>70%</item>
+        <item>75%</item>
+        <item>80%</item>
+        <item>85%</item>
+        <item>90%</item>
+        <item>95%</item>
+    </string-array>
+    <string-array name="charge_limit_values" translatable="false">
+        <item>off</item>
+        <item>70</item>
+        <item>75</item>
+        <item>80</item>
+        <item>85</item>
+        <item>90</item>
+        <item>95</item>
+    </string-array>
+
+    <!-- Settings.Global.lid_behavior values; 3 is added by the losrock
+         frameworks/base patch (PhoneWindowManager LID_BEHAVIOR_SCREEN_OFF) -->
+    <string-array name="lid_action_entries" translatable="false">
+        <item>@string/lid_action_sleep</item>
+        <item>@string/lid_action_screen_off</item>
+        <item>@string/lid_action_none</item>
+    </string-array>
+    <string-array name="lid_action_values" translatable="false">
+        <item>1</item>
+        <item>3</item>
+        <item>0</item>
+    </string-array>
+
+    <string-array name="hdmi_rotation_entries">
+        <item>@string/hdmi_rotation_auto</item><item>0°</item><item>90°</item><item>180°</item><item>270°</item>
+    </string-array>
+    <string-array name="hdmi_rotation_values">
+        <item>-1</item><item>0</item><item>1</item><item>2</item><item>3</item>
+    </string-array>
+    <string-array name="hdmi_color_format_entries">
+        <item>@string/hdmi_color_format_auto</item><item>@string/hdmi_color_format_444</item><item>@string/hdmi_color_format_422</item><item>@string/hdmi_color_format_420</item>
+    </string-array>
+    <!-- meson_drm.hdmi_color_format values -->
+    <string-array name="hdmi_color_format_values">
+        <item>auto</item><item>yuv444</item><item>yuv422</item><item>yuv420</item>
+    </string-array>
+    <string-array name="hdmi_cec_power_entries">
+        <item>@string/hdmi_cec_power_none</item><item>@string/hdmi_cec_power_tv</item><item>@string/hdmi_cec_power_audio</item><item>@string/hdmi_cec_power_broadcast</item>
+    </string-array>
+    <string-array name="hdmi_cec_power_values">
+        <item>none</item><item>to_tv</item><item>to_tv_and_audio_system</item><item>broadcast</item>
+    </string-array>
+    <string-array name="hdmi_audio_mode_entries">
+        <item>@string/hdmi_audio_mode_auto</item><item>@string/hdmi_audio_mode_stereo</item><item>@string/hdmi_audio_mode_manual</item>
+    </string-array>
+    <string-array name="hdmi_audio_mode_values" translatable="false">
+        <item>auto</item><item>stereo</item><item>manual</item>
+    </string-array>
+    <string-array name="hdmi_audio_format_entries">
+        <item>@string/hdmi_audio_pcm51</item><item>@string/hdmi_audio_pcm71</item><item>@string/hdmi_audio_ac3</item><item>@string/hdmi_audio_eac3</item><item>@string/hdmi_audio_eac3_joc</item><item>@string/hdmi_audio_dts</item>
+    </string-array>
+    <string-array name="hdmi_audio_format_values" translatable="false">
+        <item>pcm51</item><item>pcm71</item><item>ac3</item><item>eac3</item><item>eac3_joc</item><item>dts</item>
+    </string-array>
+</resources>

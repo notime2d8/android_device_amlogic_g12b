@@ -1,0 +1,6 @@
+# Handheld Settings (system_app) shows the zram writeback size in use
+# (vendor.max3pro.ext_ram.active)
+get_prop(system_app, vendor_max3pro_prop)
+# Handheld Settings shows whether the kernel has the HDMI colour format
+# setting and which format is on the wire
+allow system_app sysfs_max3pro_hdmi_format:file r_file_perms;

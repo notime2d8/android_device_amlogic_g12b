@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- V4L2 hardware codecs. The software codecs are in media_codecs.xml.
+     Sizes are the G12B driver limits, tested up to 1080p. Smaller streams than the minimum
+     use the software decoders. Bitrates are codec level or driver limits. -->
+<MediaCodecs>
+    <Decoders>
+        <!-- g12a_h264.bin: up to 4096 wide or high, and at most 36864 macroblocks per frame (max_mb_total,
+             the Level 5.1 MaxFS), so 4096x2304 or 2304x4096. Bitrate: Level 5.1 High profile (300 Mbps). -->
+        <MediaCodec name="c2.v4l2.avc.decoder" type="video/avc">
+            <Limit name="size" min="256x144" max="4096x4096" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="1-36864" />
+            <Limit name="bitrate" range="1-300000000" />
+            <Limit name="concurrent-instances" max="1" />
+            <Feature name="adaptive-playback" />
+        </MediaCodec>
+        <!-- 4K at up to 30 fps. blocks-per-second is 4096x2304 at 30 fps (256x144 blocks x 30), so
+             3840x2160 and 4096x2160 at 30 fps fit and 4K60 does not. Bitrate: Level 5.1 High tier (160 Mbps).
+             4K needs 25 x ~12.5 MB capture buffers. -->
+        <MediaCodec name="c2.v4l2.hevc.decoder" type="video/hevc">
+            <Limit name="size" min="256x144" max="4096x2304" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" range="1-1105920" />
+            <Limit name="performance-point-3840x2160" value="30" />
+            <Limit name="bitrate" range="1-160000000" />
+            <Limit name="concurrent-instances" max="1" />
+            <Feature name="adaptive-playback" />
+        </MediaCodec>
+        <!-- sm1_vp9_mmu.bin decodes up to 8192x4320. The 12 NV12 capture buffers are contiguous: ~150 MB at 4K,
+             ~265 MB at 5K, so above 4K the allocation can fail with this board's CMA. Bitrate: Level 6.1 (180 Mbps). -->
+        <MediaCodec name="c2.v4l2.vp9.decoder" type="video/x-vnd.on2.vp9">
+            <Limit name="size" min="256x144" max="8192x4320" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="bitrate" range="1-180000000" />
+            <Limit name="concurrent-instances" max="1" />
+            <Feature name="adaptive-playback" />
+        </MediaCodec>
+        <!-- The driver decodes at the size it is started with, so
+             there is no adaptive playback: a stream that changes size needs a new codec. Bitrate: Main profile
+             High level (80 Mbps). -->
+        <MediaCodec name="c2.v4l2.mpeg2.decoder" type="video/mpeg2">
+            <Limit name="size" min="256x144" max="1920x1080" />
+            <Limit name="alignment" value="2x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="bitrate" range="1-80000000" />
+            <Limit name="concurrent-instances" max="1" />
+        </MediaCodec>
+    </Decoders>
+    <Encoders>
+        <!-- HCODEC H.264 firmware: 160x128 up to 2048 wide (7-bit macroblock column counter). The driver allows
+             8192 high; block-count keeps the frame within Level 5.1 MaxFS (36864 macroblocks, e.g. 2048x4608),
+             the highest level the driver offers. Bitrate: the driver's V4L2_CID_MPEG_VIDEO_BITRATE maximum (20 Mbps). -->
+        <MediaCodec name="c2.v4l2.avc.encoder" type="video/avc">
+            <Limit name="size" min="160x128" max="2048x8192" />
+            <Limit name="alignment" value="16x2" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="block-count" range="1-36864" />
+            <Limit name="bitrate" range="1-20000000" />
+            <Limit name="concurrent-instances" max="1" />
+            <Feature name="bitrate-modes" value="VBR,CBR" />
+        </MediaCodec>
+        <!-- 4K at up to 30 fps: Wave420L accepts 256x128 to 4096x2304 (wave420l.h), same blocks-per-second
+             cap as the decoder. Bitrate: the driver's V4L2_CID_MPEG_VIDEO_BITRATE maximum (60 Mbps). -->
+        <MediaCodec name="c2.v4l2.hevc.encoder" type="video/hevc">
+            <Limit name="size" min="256x128" max="4096x2304" />
+            <Limit name="alignment" value="8x8" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" range="1-1105920" />
+            <Limit name="performance-point-3840x2160" value="30" />
+            <Limit name="bitrate" range="1-60000000" />
+            <Limit name="concurrent-instances" max="1" />
+            <Feature name="bitrate-modes" value="VBR,CBR" />
+        </MediaCodec>
+    </Encoders>
+</MediaCodecs>

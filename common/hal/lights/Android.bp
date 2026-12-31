@@ -1,0 +1,19 @@
+// Lights HAL for the RGB10 Max 3 Pro: panel backlight only (the board has
+// no notification/battery LEDs Android can drive).
+package {
+    default_applicable_licenses: ["device_amlogic_common_license"],
+}
+
+cc_binary {
+    name: "android.hardware.light-service.g12b",
+    relative_install_path: "hw",
+    init_rc: ["lights-g12b.rc"],
+    vintf_fragments: ["lights-g12b.xml"],
+    vendor: true,
+    shared_libs: [
+        "libbase",
+        "libbinder_ndk",
+        "android.hardware.light-V1-ndk",
+    ],
+    srcs: ["lights.cpp"],
+}

@@ -1,0 +1,117 @@
+# Powkiddy RGB10 Max 3 Pro (Amlogic A311D)
+import /vendor/etc/init/hw/init.g12b.usb.rc
+
+on early-init
+    # The 6.18 kernel has no ashmem. libcutils only uses memfd for apps that
+    # target SDK 37+, so older apps (every video player) failed to create
+    # shared memory: Codec2 input pools died with "cannot allocate memory at
+    # all" and ashmem_create_region() returned -1. Force memfd for everyone.
+    setprop sys.use_memfd true
+    mount debugfs debugfs /sys/kernel/debug
+    chmod 0755 /sys/kernel/debug
+
+on init
+    # prng_seeder starts at early-init and tries /dev/hw_random once, before
+    # ueventd's coldboot has created the node (the meson RNG is built in, but
+    # coldboot ends about a second later). It then parks itself for the whole
+    # boot ("Hanging forever because setup failed"). "on init" runs after
+    # coldboot: start it again.
+    restart prng_seeder
+
+    write /proc/sys/vm/page-cluster 0
+
+    # Deep suspend failed both physical-key and timed-wake testing.
+    # Use the validated shallow mode until deep resume is reliable.
+    write /sys/power/mem_sleep s2idle
+
+    # Storage: eMMC = mmcblk0, microSD = mmcblk1 (aliases in kernel/g12b-android.dts.in)
+    write /sys/block/mmcblk0/queue/iostats 0
+    write /sys/block/mmcblk0/queue/scheduler mq-deadline
+    write /sys/block/mmcblk1/queue/iostats 0
+    write /sys/block/mmcblk1/queue/scheduler mq-deadline
+
+on fs
+    mount_all /vendor/etc/fstab.g12b
+
+# zram is set up in init.g12b.handheld.rc (size picked in Handheld Settings)
+
+on post-fs
+    setprop ro.hardware.hwcomposer drm_meson
+
+on boot
+    # cfg80211 (built in) looked for regulatory.db before /vendor was mounted
+    # and does not retry by itself.
+    exec_background - root root -- /system/bin/iw reg reload
+    # CPU: schedutil on both clusters (policy0 = 2x A53, policy2 = 4x A73)
+    write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor schedutil
+    write /sys/devices/system/cpu/cpufreq/policy2/scaling_governor schedutil
+
+    # Backlight and charge_behaviour permissions are set in ueventd.rc
+
+on zygote-start
+    mkdir /data/vendor/wifi 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa 0770 wifi wifi
+    mkdir /data/vendor/wifi/wpa/sockets 0770 wifi wifi
+
+# Wi-Fi comes from a USB dongle, if one is plugged in
+service wpa_supplicant /vendor/bin/hw/wpa_supplicant \
+    -g@android:wpa_wlan0
+    interface aidl android.hardware.wifi.supplicant.ISupplicant/default
+    socket wpa_wlan0 dgram 660 wifi wifi
+    class main
+    user root
+    disabled
+    oneshot
+
+service bugreport /system/bin/dumpstate -d -p -z
+    class main
+    user root
+    disabled
+    oneshot
+
+# ---- Bring-up log (userdebug/eng only) ----
+# logcat (all buffers) and the kernel log go to /cache/bootlog/, which a PC can
+# read without adb: in U-Boot's VOLUME-DOWN USB mode, cache is the eMMC at
+# 93 MiB (240 MiB, ext4):
+#   sudo mount -o ro,loop,offset=$((93*1048576)),sizelimit=$((240*1048576)) /dev/sdb /mnt/cache
+# The files of the previous boot are kept as *.prev.
+on post-fs && property:ro.debuggable=1
+    mkdir /cache/bootlog 0775 root log
+    # No "$" in these commands: init would read "$x" as a property
+    exec - root root -- /system/bin/sh -c "cd /cache/bootlog; mv -f logcat.txt logcat.txt.prev; mv -f dmesg.txt dmesg.txt.prev; true"
+    start max3pro_bootdmesg
+
+on property:init.svc.logd=running && property:ro.debuggable=1
+    start max3pro_bootlog
+
+# Once Android is up the two log writers stop: the dmesg loop does a sync to
+# the eMMC every 5 s and logcat writes all buffers, both competing with boot
+# I/O and wearing the flash. Only the boot itself is logged, which is what
+# matters when it fails before adb is up. adb shell setprop
+# persist.sys.max3pro.keep_bootlog 1 (then reboot) keeps them running.
+on property:sys.boot_completed=1 && property:ro.debuggable=1 && property:persist.sys.max3pro.keep_bootlog=0
+    stop max3pro_bootdmesg
+    stop max3pro_bootlog
+
+service max3pro_bootlog /system/bin/logcat -b all -v threadtime -f /cache/bootlog/logcat.txt -r 8192 -n 4
+    user root
+    group root log
+    disabled
+    oneshot
+
+service max3pro_bootdmesg /system/bin/sh -c "while true; do /system/bin/dmesg > /cache/bootlog/dmesg.tmp && mv -f /cache/bootlog/dmesg.tmp /cache/bootlog/dmesg.txt; sync; sleep 5; done"
+    user root
+    group root log
+    disabled
+    oneshot
+
+# First-boot install of the APKs in /system/etc/preinstall (see preinstall/)
+service max3pro_preinstall /system/bin/sh /system/bin/max3pro_preinstall.sh
+    user shell
+    group shell
+    disabled
+    oneshot
+    seclabel u:r:shell:s0
+
+on property:sys.boot_completed=1
+    start max3pro_preinstall

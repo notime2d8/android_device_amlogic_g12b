@@ -1,0 +1,417 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] media: meson: hcodec: PLL rate through the clock framework,
+ DOS clock for the pins
+
+From Libre Computer linux-6.18.y-lc-20261109 (78e686f66b91):
+
+- clk: meson: add mux and divider ops that retune a PLL only when nothing else uses it.
+- hcodec: don't set gp0_pll directly for the higher speeds. It is the panel's pixel clock
+  on these devices. The 1200 MHz level is dropped; 800 MHz stays the default.
+- hcodec: keep the DOS clock on while changing power domains. Writing without it hung the
+  SoC (KI-181).
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/clk/meson/clk-regmap.c            | 150 ++++++++++++++++++++++
+ drivers/clk/meson/clk-regmap.h            |   2 +
+ drivers/clk/meson/g12a.c                  |   7 +-
+ drivers/staging/media/meson/vdec/hcodec.c | 101 +++++++++------
+ 4 files changed, 216 insertions(+), 44 deletions(-)
+
+diff --git a/drivers/clk/meson/clk-regmap.c b/drivers/clk/meson/clk-regmap.c
+index 1ed56fe63..06bb860d7 100644
+--- a/drivers/clk/meson/clk-regmap.c
++++ b/drivers/clk/meson/clk-regmap.c
+@@ -163,6 +163,97 @@ static int clk_regmap_div_set_rate(struct clk_hw *hw, unsigned long rate,
+ 				  clk_div_mask(div->width) << div->shift, val);
+ };
+ 
++/*
++ * A parent already running within this of the request is the request: the
++ * fixed dividers of the 2 GHz fixed PLL read a few Hz off their nominal rate
++ * (fclk_div2p5 reads 799999987 Hz), and a PLL that could make the exact
++ * nominal rate must not win over them by those few Hz.
++ */
++#define CLK_REGMAP_RETUNE_PPM	1
++
++static unsigned long clk_regmap_retune_tol(unsigned long rate)
++{
++	return rate / 1000000 * CLK_REGMAP_RETUNE_PPM;
++}
++
++/*
++ * For a divider with CLK_SET_RATE_PARENT over a mux whose parents include
++ * programmable PLLs shared with other consumers (G12A/SM1 GP0, HiFi).
++ *
++ * A request no faster than some running mux input is made from the running
++ * inputs as they are, through a divisor, and no PLL is retuned for it: the
++ * best rate at or below the request (within the tolerance; never above it,
++ * so CLK_DIVIDER_ROUND_CLOSEST picks the same rate).  This covers the rates
++ * the fixed dividers make only approximately (a 267 MHz thermal level is
++ * fclk_div2p5 / 3), which must never start a PLL.
++ *
++ * Only a request above every running input is passed to the mux at divisor 1,
++ * where clk_regmap_mux_retune_ops picks a PLL to make it.
++ *
++ * A running input is a prepared one, or one whose rate cannot move (a fixed
++ * divider rounds every request to its own rate).  A PLL nobody holds keeps
++ * the last rate it was set to; counted, a GP0 left at 1150 MHz would turn
++ * every later request below it into a division of the fixed dividers until
++ * reboot.  An idle fixed divider still counts, or a 267 MHz request made
++ * while the NPU is unbound would lose fclk_div2p5 / 3 to fclk_div4 / 2.
++ */
++static int clk_regmap_div_retune_determine_rate(struct clk_hw *hw,
++						struct clk_rate_request *req)
++{
++	struct clk_regmap *clk = to_clk_regmap(hw);
++	struct clk_regmap_div_data *div = clk_get_regmap_div_data(clk);
++	struct clk_hw *mux = clk_hw_get_parent(hw);
++	unsigned long tol = clk_regmap_retune_tol(req->rate);
++	unsigned long best = 0, best_prate = 0, top = 0;
++	struct clk_rate_request preq;
++	unsigned int i, d;
++
++	if (!mux || div->table || (div->flags & ~CLK_DIVIDER_ROUND_CLOSEST))
++		return clk_regmap_div_determine_rate(hw, req);
++
++	for (i = 0; i < clk_hw_get_num_parents(mux); i++) {
++		struct clk_hw *p = clk_hw_get_parent_by_index(mux, i);
++		unsigned long r = p ? clk_hw_get_rate(p) : 0;
++
++		/* an idle input that rounds the request elsewhere can be retuned */
++		if (r && !clk_hw_is_prepared(p) && clk_hw_round_rate(p, req->rate) != r)
++			r = 0;
++		top = max(top, r);
++		for (d = 1; r && d <= clk_div_mask(div->width) + 1; d++) {
++			unsigned long now = DIV_ROUND_UP(r, d);
++
++			/* never above the request, so the largest is also the closest */
++			if (now <= req->rate + tol && now > best) {
++				best = now;
++				best_prate = r;
++			}
++		}
++	}
++	if (best && req->rate <= top + tol) {
++		req->best_parent_hw = mux;
++		req->best_parent_rate = best_prate;
++		req->rate = best;
++		return 0;
++	}
++
++	clk_hw_init_rate_request(mux, &preq, req->rate);
++	if (__clk_determine_rate(mux, &preq) || !preq.rate || preq.rate > req->rate)
++		return clk_regmap_div_determine_rate(hw, req);
++
++	req->best_parent_hw = mux;
++	req->best_parent_rate = preq.rate;
++	req->rate = preq.rate;
++	return 0;
++}
++
++const struct clk_ops clk_regmap_divider_retune_ops = {
++	.init = clk_regmap_init,
++	.recalc_rate = clk_regmap_div_recalc_rate,
++	.determine_rate = clk_regmap_div_retune_determine_rate,
++	.set_rate = clk_regmap_div_set_rate,
++};
++EXPORT_SYMBOL_NS_GPL(clk_regmap_divider_retune_ops, "CLK_MESON");
++
+ /* Would prefer clk_regmap_div_ro_ops but clashes with qcom */
+ 
+ const struct clk_ops clk_regmap_divider_ops = {
+@@ -224,6 +315,65 @@ const struct clk_ops clk_regmap_mux_ops = {
+ };
+ EXPORT_SYMBOL_NS_GPL(clk_regmap_mux_ops, "CLK_MESON");
+ 
++/*
++ * For a mux with CLK_SET_RATE_PARENT whose parents include programmable PLLs
++ * shared with other consumers (G12A/SM1 GP0, HiFi): a parent already at the
++ * request is taken as it is, so no PLL is retuned for a rate a running clock
++ * gives; only when none is does a parent get retuned, the closest rate at or
++ * below the request winning.  A parent whose rate a consumer holds
++ * (clk_rate_exclusive_get) offers only that rate, so it is never retuned
++ * underneath its holder.
++ */
++static int clk_regmap_mux_retune_determine_rate(struct clk_hw *hw,
++						struct clk_rate_request *req)
++{
++	unsigned long tol = clk_regmap_retune_tol(req->rate);
++	unsigned int i, n = clk_hw_get_num_parents(hw);
++	struct clk_hw *best = NULL;
++	unsigned long best_rate = 0;
++
++	for (i = 0; i < n; i++) {
++		struct clk_hw *p = clk_hw_get_parent_by_index(hw, i);
++		unsigned long r = p ? clk_hw_get_rate(p) : 0;
++
++		if (r && r <= req->rate && req->rate - r <= tol && r > best_rate) {
++			best = p;
++			best_rate = r;
++		}
++	}
++
++	for (i = 0; !best && i < n; i++) {
++		struct clk_hw *p = clk_hw_get_parent_by_index(hw, i);
++		struct clk_rate_request preq;
++
++		if (!p)
++			continue;
++		clk_hw_init_rate_request(p, &preq, req->rate);
++		if (__clk_determine_rate(p, &preq))
++			continue;
++		if (preq.rate <= req->rate && preq.rate > best_rate) {
++			req->best_parent_hw = p;
++			best_rate = preq.rate;
++		}
++	}
++	if (best)
++		req->best_parent_hw = best;
++	if (!best_rate)
++		return -EINVAL;
++
++	req->best_parent_rate = best_rate;
++	req->rate = best_rate;
++	return 0;
++}
++
++const struct clk_ops clk_regmap_mux_retune_ops = {
++	.init		= clk_regmap_init,
++	.get_parent = clk_regmap_mux_get_parent,
++	.set_parent = clk_regmap_mux_set_parent,
++	.determine_rate = clk_regmap_mux_retune_determine_rate,
++};
++EXPORT_SYMBOL_NS_GPL(clk_regmap_mux_retune_ops, "CLK_MESON");
++
+ const struct clk_ops clk_regmap_mux_ro_ops = {
+ 	.init		= clk_regmap_init,
+ 	.get_parent = clk_regmap_mux_get_parent,
+diff --git a/drivers/clk/meson/clk-regmap.h b/drivers/clk/meson/clk-regmap.h
+index 8e5c39b02..eb559f669 100644
+--- a/drivers/clk/meson/clk-regmap.h
++++ b/drivers/clk/meson/clk-regmap.h
+@@ -86,6 +86,7 @@ clk_get_regmap_div_data(struct clk_regmap *clk)
+ }
+ 
+ extern const struct clk_ops clk_regmap_divider_ops;
++extern const struct clk_ops clk_regmap_divider_retune_ops;
+ extern const struct clk_ops clk_regmap_divider_ro_ops;
+ 
+ /**
+@@ -116,6 +117,7 @@ clk_get_regmap_mux_data(struct clk_regmap *clk)
+ }
+ 
+ extern const struct clk_ops clk_regmap_mux_ops;
++extern const struct clk_ops clk_regmap_mux_retune_ops;
+ extern const struct clk_ops clk_regmap_mux_ro_ops;
+ 
+ #endif /* __CLK_REGMAP_H */
+diff --git a/drivers/clk/meson/g12a.c b/drivers/clk/meson/g12a.c
+index fb336d8f2..ee38dc74c 100644
+--- a/drivers/clk/meson/g12a.c
++++ b/drivers/clk/meson/g12a.c
+@@ -3016,10 +3016,11 @@ static struct clk_regmap g12a_vdec_hcodec_sel = {
+ 	},
+ 	.hw.init = &(struct clk_init_data){
+ 		.name = "vdec_hcodec_sel",
+-		.ops = &clk_regmap_mux_ops,
++		.ops = &clk_regmap_mux_retune_ops,
+ 		.parent_hws = g12a_vdec_parents,
+ 		.num_parents = ARRAY_SIZE(g12a_vdec_parents),
+-		.flags = 0,
++		/* the encoder's levels above 800 MHz are made by a HiFi / GP0 PLL */
++		.flags = CLK_SET_RATE_PARENT,
+ 	},
+ };
+ 
+@@ -3032,7 +3033,7 @@ static struct clk_regmap g12a_vdec_hcodec_div = {
+ 	},
+ 	.hw.init = &(struct clk_init_data){
+ 		.name = "vdec_hcodec_div",
+-		.ops = &clk_regmap_divider_ops,
++		.ops = &clk_regmap_divider_retune_ops,
+ 		.parent_hws = (const struct clk_hw *[]) {
+ 			&g12a_vdec_hcodec_sel.hw
+ 		},
+diff --git a/drivers/staging/media/meson/vdec/hcodec.c b/drivers/staging/media/meson/vdec/hcodec.c
+index 5f1a22884..aee7d6ae5 100644
+--- a/drivers/staging/media/meson/vdec/hcodec.c
++++ b/drivers/staging/media/meson/vdec/hcodec.c
+@@ -116,15 +116,19 @@ static const u8 qp_to_qpc[] = {
+ };
+ 
+ /*
+- * HCODEC encoder turbo clock level (0-2).
++ * HCODEC encoder turbo clock level (0-1; a higher value is level 1).
+  *
+  *   0: 800 MHz -- default, matches VDEC_1/HEVC thermal state 0
+- *   1: 1000 MHz -- +4% fps gain (requires gp0_pll on G12B+)
+- *   2: 1200 MHz -- +7% fps gain, max stable (requires gp0_pll on G12B+)
++ *   1: 1000 MHz -- +4% fps gain (a GP0 / HiFi PLL on G12A+)
+  *
+- * Levels 1-2 are silently ignored on GXL (no gp0_pll); the encoder falls
+- * back to the thermal-state rate.  On G12A/G12B/SM1 gp0_pll is available
+- * and the target rate is applied on the next hcodec_poweron().
++ * The cap is 1000 MHz.  1200 MHz (+7% fps) is not a rate every unit's
++ * encoder runs: on S905D3 two of four units stall or emit a corrupt SPS
++ * at 1200 MHz from either PLL, while each unit tested at 1000 MHz ran clean.
++ *
++ * Level 1 is silently ignored on GXL (no PLL on its HCODEC mux); the
++ * encoder falls back to the thermal-state rate.  On G12A/G12B/SM1 the
++ * clock framework picks a free PLL (see hcodec_holds_rate()); the target
++ * rate is applied on the next hcodec_poweron().
+  *
+  * Note: turbo only affects HCODEC (encoder).  VDEC_1 and VDEC_HEVC
+  * (decoders) remain at the thermal cooling rate.
+@@ -132,7 +136,7 @@ static const u8 qp_to_qpc[] = {
+ static unsigned int hcodec_turbo;
+ module_param(hcodec_turbo, uint, 0644);
+ MODULE_PARM_DESC(hcodec_turbo,
+-		 "HCODEC encoder turbo: 0=800MHz 1=1000MHz 2=1200MHz (default=0)");
++		 "HCODEC encoder turbo: 0=800MHz 1=1000MHz, the cap (default=0)");
+ 
+ /*
+  * Auto-clock gate settle delay in microseconds.
+@@ -157,8 +161,7 @@ MODULE_PARM_DESC(hcodec_settle_us,
+  */
+ static const unsigned long hcodec_turbo_rates[] = {
+ 	800000000,	/* 0: default */
+-	1000000000,	/* 1: +4% fps */
+-	1200000000,	/* 2: +7% fps, max stable */
++	1000000000,	/* 1: +4% fps, the cap */
+ };
+ 
+ #define HCODEC_TURBO_MAX (ARRAY_SIZE(hcodec_turbo_rates) - 1)
+@@ -203,45 +206,33 @@ void hcodec_thermal_update(struct amvdec_core *core, unsigned long rate)
+ 		clk_set_rate(core->hcodec_clk, rate);
+ }
+ 
++/*
++ * On G12A/G12B/SM1 the HCODEC mux reaches the GP0 and HiFi PLLs, which
++ * other consumers (the NPU, MIPI DSI) also run from.  The encoder asks its
++ * own clock for the rate and the clock framework picks the input: a fixed
++ * divider for any rate one makes, a free PLL above them.  The rate is held
++ * (clk_rate_exclusive_get) while the encoder is powered, so no other
++ * consumer retunes that PLL underneath it; a PLL another consumer holds
++ * offers only its held rate, and a level no free input makes falls to the
++ * closest rate below it.  GXL's mux reaches no PLL and takes no hold.
++ */
++static bool hcodec_holds_rate(struct amvdec_core *core)
++{
++	return core->hcodec_clk &&
++	       core->platform->revision >= VDEC_REVISION_G12A;
++}
++
+ static void hcodec_clk_enable(struct amvdec_core *core)
+ {
+ 	if (core->hcodec_clk) {
+ 		unsigned long target = hcodec_target_rate(core);
+ 
+-		/*
+-		 * If gp0_pll is available and target > fclk_div2p5 (800 MHz),
+-		 * switch the mux parent to gp0_pll so the PLL can be
+-		 * programmed to the exact rate. Without clk_set_parent the
+-		 * mux stays on fclk_div2p5 and clk_set_rate silently caps
+-		 * at 800 MHz (the mux lacks CLK_SET_RATE_PARENT).
+-		 */
+-		/*
+-		 * clk_set_parent must target the MUX (vdec_hcodec_sel),
+-		 * not the gate (vdec_hcodec). The chain is:
+-		 *   gate -> div -> mux -> {fclk_div2p5, gp0_pll, ...}
+-		 * clk_get_parent twice to reach the mux.
+-		 */
+-		if (core->gp0_pll && target > 800000000) {
+-			/*
+-			 * gp0_pll must be enabled at the target rate BEFORE
+-			 * switching the mux. Otherwise CLK_MUX_ROUND_CLOSEST
+-			 * sees gp0_pll at 0 Hz and picks fclk_div2p5 instead.
+-			 */
+-			clk_set_rate(core->gp0_pll, target);
+-			clk_prepare_enable(core->gp0_pll);
+-
+-			struct clk *div = clk_get_parent(core->hcodec_clk);
+-			struct clk *mux = div ? clk_get_parent(div) : NULL;
+-
+-			if (mux)
+-				clk_set_parent(mux, core->gp0_pll);
+-		}
+-
+ 		clk_set_rate(core->hcodec_clk, target);
++		if (hcodec_holds_rate(core))
++			clk_rate_exclusive_get(core->hcodec_clk);
+ 		clk_prepare_enable(core->hcodec_clk);
+-		dev_info(core->dev, "HCODEC: clk=%lu target=%lu gp0=%lu\n",
+-			 clk_get_rate(core->hcodec_clk), target,
+-			 core->gp0_pll ? clk_get_rate(core->gp0_pll) : 0);
++		dev_info(core->dev, "HCODEC: clk=%lu target=%lu\n",
++			 clk_get_rate(core->hcodec_clk), target);
+ 	} else if (core->regmap_hhi) {
+ 		/* Direct HHI programming: fclk_div3 (~667MHz), div=1, gate=on */
+ 		regmap_update_bits(core->regmap_hhi, HHI_VDEC_CLK_CNTL,
+@@ -253,6 +244,8 @@ static void hcodec_clk_disable(struct amvdec_core *core)
+ {
+ 	if (core->hcodec_clk) {
+ 		clk_disable_unprepare(core->hcodec_clk);
++		if (hcodec_holds_rate(core))
++			clk_rate_exclusive_put(core->hcodec_clk);
+ 	} else if (core->regmap_hhi) {
+ 		regmap_update_bits(core->regmap_hhi, HHI_VDEC_CLK_CNTL,
+ 				   HCODEC_CLK_GATE, 0);
+@@ -404,6 +397,8 @@ MODULE_PARM_DESC(ki118_block_manager,
+  */
+ static void hcodec_unpin_decode_engines(struct amvdec_core *core)
+ {
++	/* KI-181: the puts write DOS registers; keep the DOS clock on. */
++	clk_prepare_enable(core->dos_clk);
+ 	if (core->hcodec_holds_hevc) {
+ 		core->hcodec_holds_hevc = false;
+ 		vdec_hevc_power_put(core);
+@@ -412,12 +407,32 @@ static void hcodec_unpin_decode_engines(struct amvdec_core *core)
+ 		core->hcodec_holds_vdec1 = false;
+ 		vdec_1_power_put(core);
+ 	}
++	clk_disable_unprepare(core->dos_clk);
+ }
+ 
++static int __hcodec_pin_decode_engines(struct amvdec_core *core);
++
++/*
++ * KI-181: vdec_1_power_get()/vdec_hevc_power_get() write DOS registers.
++ * Their session callers hold the DOS clock (vdec.c start), but the HCODEC
++ * pin runs before hcodec_poweron() enables it, so after an earlier
++ * session's poweroff dropped it they wrote an unclocked DOS block and the
++ * next bus access hung the SoC.
++ */
+ static int hcodec_pin_decode_engines(struct amvdec_core *core)
+ {
+ 	int ret;
+ 
++	clk_prepare_enable(core->dos_clk);
++	ret = __hcodec_pin_decode_engines(core);
++	clk_disable_unprepare(core->dos_clk);
++	return ret;
++}
++
++static int __hcodec_pin_decode_engines(struct amvdec_core *core)
++{
++	int ret;
++
+ 	if (!core->hcodec_holds_vdec1) {
+ 		ret = vdec_1_power_get(core, true);	/* HCODEC still off -> safe */
+ 		if (ret)
+@@ -482,10 +497,14 @@ static void hcodec_poweroff_and_unpin(struct amvdec_core *core)
+ 		}
+ 	}
+ 	mutex_unlock(&core->hw_lock);
++	/* KI-181: the puts write DOS registers; hcodec_poweroff() dropped the
++	 * DOS clock, so hold it across them. */
++	clk_prepare_enable(core->dos_clk);
+ 	if (unpin)
+ 		vdec_1_power_put(core);
+ 	if (unpin_hevc)
+ 		vdec_hevc_power_put(core);
++	clk_disable_unprepare(core->dos_clk);
+ 	wake_up(&core->hevc_dec_wq);
+ }
+ 

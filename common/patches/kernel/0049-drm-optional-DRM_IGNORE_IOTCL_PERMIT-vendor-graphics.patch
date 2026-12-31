@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Max 3 Pro device tree <max3pro@localhost>
+Date: Fri, 6 Nov 2026 18:08:07 +0000
+Subject: [PATCH 43/46] drm: optional DRM_IGNORE_IOTCL_PERMIT (vendor graphics
+ stacks)
+
+---
+ drivers/gpu/drm/Kconfig     | 4 ++++
+ drivers/gpu/drm/drm_ioctl.c | 2 ++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/drivers/gpu/drm/Kconfig b/drivers/gpu/drm/Kconfig
+index 4b0228c88..265f9ae78 100644
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -38,6 +38,10 @@ config DRM_MIPI_DBI
+ 	depends on DRM
+ 	select DRM_KMS_HELPER
+ 
++config DRM_IGNORE_IOTCL_PERMIT
++	bool "Ignore drm ioctl permission"
++	depends on DRM
++
+ config DRM_MIPI_DSI
+ 	bool
+ 	depends on DRM
+diff --git a/drivers/gpu/drm/drm_ioctl.c b/drivers/gpu/drm/drm_ioctl.c
+index e81ec3eb5..925d7812c 100644
+--- a/drivers/gpu/drm/drm_ioctl.c
++++ b/drivers/gpu/drm/drm_ioctl.c
+@@ -591,6 +591,7 @@ static int drm_set_client_name(struct drm_device *dev, void *data,
+ 
+ static int drm_ioctl_permit(u32 flags, struct drm_file *file_priv)
+ {
++#ifndef CONFIG_DRM_IGNORE_IOTCL_PERMIT
+ 	/* ROOT_ONLY is only for CAP_SYS_ADMIN */
+ 	if (unlikely((flags & DRM_ROOT_ONLY) && !capable(CAP_SYS_ADMIN)))
+ 		return -EACCES;
+@@ -609,6 +610,7 @@ static int drm_ioctl_permit(u32 flags, struct drm_file *file_priv)
+ 	if (unlikely(!(flags & DRM_RENDER_ALLOW) &&
+ 		     drm_is_render_client(file_priv)))
+ 		return -EACCES;
++#endif
+ 
+ 	return 0;
+ }

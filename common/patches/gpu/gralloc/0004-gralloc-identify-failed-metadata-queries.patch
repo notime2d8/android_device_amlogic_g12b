@@ -1,0 +1,38 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] gralloc: identify metadata errors and quiet optional queries
+
+Include the metadata namespace and value in failure messages. Unsupported
+optional queries are expected capability probes: keep their return code
+and log at verbose level, retaining error logs for actual failures.
+No metadata storage or buffer ABI changes.
+
+---
+diff --git a/product/wsialloc/android/src/stablec/mapper/mapper.cpp b/product/wsialloc/android/src/stablec/mapper/mapper.cpp
+--- a/product/wsialloc/android/src/stablec/mapper/mapper.cpp
++++ b/product/wsialloc/android/src/stablec/mapper/mapper.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include "mapper.hpp"
+ 
++#include <cinttypes>
+ #include <cstdint>
+ #include <unordered_map>
+ #include <vector>
+@@ -283,7 +284,16 @@
+ 	auto err = common::get(buffer, common_metadata, out_buffer, get_encode_function(common_metadata));
+ 	if (err != common::mapper_error::NONE)
+ 	{
+-		ALOGE("Failed to get metadata. Mapper error: %d\n", static_cast<int>(err));
++		// Optional metadata queries may legitimately be unsupported.
++		if (err == common::mapper_error::UNSUPPORTED)
++		{
++			ALOGV("Unsupported metadata %s:%" PRId64, metadataType.name, metadataType.value);
++		}
++		else
++		{
++			ALOGE("Failed to get metadata %s:%" PRId64 ". Mapper error: %d",
++			      metadataType.name, metadataType.value, static_cast<int>(err));
++		}
+ 		return -mapper_error_to_stablec_error(err);
+ 	}
+ 

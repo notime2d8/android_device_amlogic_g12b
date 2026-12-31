@@ -1,0 +1,37 @@
+From 3e5b5464ee8406fce5b07327d898b573becd4aa2 Mon Sep 17 00:00:00 2001
+From: Max 3 Pro device tree <max3pro@localhost>
+Date: Fri, 6 Nov 2026 18:23:06 +0000
+Subject: [PATCH 46/49] gpu: hook up the Arm Mali kbase driver
+ (drivers/gpu/arm)
+
+The driver itself (Arm r51p0) is installed by the device tree's
+gpu/setup-mali.sh --kernel; this only sources its Kconfig and builds the
+directory.
+---
+ drivers/Kconfig      | 2 ++
+ drivers/gpu/Makefile | 1 +
+ 2 files changed, 3 insertions(+)
+
+diff --git a/drivers/Kconfig b/drivers/Kconfig
+index 4915a6386..29386f30d 100644
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -251,4 +251,6 @@ source "drivers/hte/Kconfig"
+ 
+ source "drivers/cdx/Kconfig"
+ 
++source "drivers/gpu/arm/Kconfig"
++
+ endmenu
+diff --git a/drivers/gpu/Makefile b/drivers/gpu/Makefile
+index b4e5e338e..8cf4a87b4 100644
+--- a/drivers/gpu/Makefile
++++ b/drivers/gpu/Makefile
+@@ -8,3 +8,4 @@ obj-y			+= host1x/ drm/ vga/ tests/
+ obj-$(CONFIG_IMX_IPUV3_CORE)	+= ipu-v3/
+ obj-$(CONFIG_TRACE_GPU_MEM)		+= trace/
+ obj-$(CONFIG_NOVA_CORE)		+= nova-core/
++obj-$(CONFIG_MALI_MIDGARD)	+= arm/
+-- 
+2.43.0
+

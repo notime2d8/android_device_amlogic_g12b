@@ -1,0 +1,8 @@
+allow appdomain same_process_hal_file:file { read execute_no_trans };
+# AudioTrack heaps use tmpfs:file while memfd_class is disabled. Match the
+# platform's audioserver -> appdomain memfd permission for those heaps.
+allow audioserver appdomain_tmpfs:file { read write getattr map };
+# MediaExtractor shares read-only sample buffers with ordinary media apps.
+allow appdomain mediaextractor_tmpfs:file { read getattr map };
+# Handheld Settings reads physical HDMI connection state.
+r_dir_file(system_app, sysfs_extcon)

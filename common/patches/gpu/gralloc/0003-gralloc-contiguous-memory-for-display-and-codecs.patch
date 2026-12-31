@@ -1,0 +1,108 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] gralloc: contiguous memory for the display and codecs
+
+The Meson display and codecs have no IOMMU, so their buffers must come from CMA.
+
+- Composer buffers: use CMA, and fall back to the system heap when it is full.
+- Codec buffers, graphic and BLOB: use CMA without a fallback, because the hardware can't use
+  anything else.
+- Allow linear BLOBs for the codecs. Reserve the 512 bytes the stream parser appends, and the
+  64 KiB rounding of the decoder's NV12 output, without changing the visible size.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/product/wsialloc/android/src/allocator/dma_buf_heaps/dma_buf_heaps.cpp b/product/wsialloc/android/src/allocator/dma_buf_heaps/dma_buf_heaps.cpp
+index 2bc0cd2b8..907d00907 100644
+--- a/product/wsialloc/android/src/allocator/dma_buf_heaps/dma_buf_heaps.cpp
++++ b/product/wsialloc/android/src/allocator/dma_buf_heaps/dma_buf_heaps.cpp
+@@ -106,14 +106,26 @@ static dma_buf_heap pick_dma_buf_heap(uint64_t usage)
+ 	{
+ 		return dma_buf_heap::protected_memory;
+ 	}
+-	else if (!(usage & GRALLOC_USAGE_HW_VIDEO_ENCODER) && (usage & GRALLOC_USAGE_HW_FB))
+-	{
+ #if defined(GRALLOC_USE_CONTIGUOUS_DISPLAY_MEMORY) && GRALLOC_USE_CONTIGUOUS_DISPLAY_MEMORY
++	/*
++	 * Displays without an IOMMU (Amlogic Meson) can only scan out physically
++	 * contiguous buffers. Besides the framebuffer, give every buffer the
++	 * composer may put on a plane (HW_COMPOSER) contiguous memory, so it can
++	 * be shown directly instead of being copied by GPU composition.
++	 * Meson V4L2 codecs also import DMA-contiguous buffers, including BLOB
++	 * bitstream buffers carrying VIDEO_ENCODER or DECODER usage.
++	 */
++	else if (usage & (GRALLOC_USAGE_HW_FB | GRALLOC_USAGE_HW_COMPOSER |
++	                  GRALLOC_USAGE_HW_VIDEO_ENCODER | GRALLOC_USAGE_DECODER))
++	{
+ 		return dma_buf_heap::physically_contiguous;
++	}
+ #else
++	else if (!(usage & GRALLOC_USAGE_HW_VIDEO_ENCODER) && (usage & GRALLOC_USAGE_HW_FB))
++	{
+ 		return dma_buf_heap::system;
+-#endif
+ 	}
++#endif
+ 	else if ((usage & GRALLOC_USAGE_SW_READ_MASK) == GRALLOC_USAGE_SW_READ_OFTEN)
+ 	{
+ 		return dma_buf_heap::system;
+@@ -131,7 +143,42 @@ unique_private_handle allocator_allocate(const buffer_descriptor_t *descriptor)
+ 	uint64_t usage = descriptor->consumer_usage | descriptor->producer_usage;
+ 	auto heap = pick_dma_buf_heap(usage);
+ 	auto heap_name = get_dma_buf_heap_name(heap);
+-	android::base::unique_fd fd{ allocator->Alloc(heap_name, descriptor->size) };
++	size_t allocation_size = descriptor->size;
++	if (heap == dma_buf_heap::physically_contiguous &&
++	    (usage & GRALLOC_USAGE_DECODER) &&
++	    descriptor->alloc_format.get_base() == MALI_GRALLOC_FORMAT_INTERNAL_NV12)
++	{
++		/* Meson's capture reservation rounds luma up to 64 KiB, then
++		 * adds half that for chroma. Preserve the image's normal plane
++		 * offsets and reserve the worst-case extra storage at the end.
++		 */
++		if (__builtin_add_overflow(allocation_size, size_t{96 * 1024}, &allocation_size))
++		{
++			return nullptr;
++		}
++	}
++	if (heap == dma_buf_heap::physically_contiguous &&
++	    (usage & GRALLOC_USAGE_DECODER) &&
++	    descriptor->alloc_format.get_base() == MALI_GRALLOC_FORMAT_INTERNAL_BLOB)
++	{
++		/* Meson ESPARSER appends a 512-byte search marker after the
++		 * compressed payload. Keep this tail outside the client-visible
++		 * BLOB capacity, including for page-aligned input allocations.
++		 */
++		if (__builtin_add_overflow(allocation_size, size_t{512}, &allocation_size))
++		{
++			return nullptr;
++		}
++	}
++	android::base::unique_fd fd{ allocator->Alloc(heap_name, allocation_size) };
++	if (fd < 0 && heap == dma_buf_heap::physically_contiguous &&
++	    !(usage & (GRALLOC_USAGE_HW_FB | GRALLOC_USAGE_HW_VIDEO_ENCODER | GRALLOC_USAGE_DECODER)))
++	{
++		/* CMA is full or missing: an overlay candidate still works from system memory */
++		MALI_GRALLOC_LOGW("%s heap allocation failed, falling back to the system heap", heap_name);
++		heap_name = get_dma_buf_heap_name(dma_buf_heap::system);
++		fd.reset(allocator->Alloc(heap_name, allocation_size));
++	}
+ 	if (fd < 0)
+ 	{
+ 		MALI_GRALLOC_LOGE("libdmabufheap allocation failed for %s heap", heap_name);
+diff --git a/product/wsialloc/android/src/core/format_info.cpp b/product/wsialloc/android/src/core/format_info.cpp
+index 655392563..845e6c83f 100644
+--- a/product/wsialloc/android/src/core/format_info.cpp
++++ b/product/wsialloc/android/src/core/format_info.cpp
+@@ -799,8 +799,8 @@ const format_ip_support_t formats_ip_support[] = {
+ 		.dpu_rd = F_NONE,
+ 		.dpu_wr = F_NONE,
+ 		.dpu_aeu_wr = F_NONE,
+-		.vpu_rd = F_NONE,
+-		.vpu_wr = F_NONE,
++		.vpu_rd = F_LIN,
++		.vpu_wr = F_LIN,
+ 		.cam_wr = F_NONE,
+ 	},
+ 	/* Depth and Stencil */

@@ -1,0 +1,79 @@
+# Handheld services and tuning for the RGB10 Max 3 Pro.
+#
+# Applies the persist.sys.max3pro.* properties that Handheld Settings stores.
+#   policy0 = cpu0-1 (Cortex-A53), policy2 = cpu2-5 (Cortex-A73)
+#   GPU devfreq: ffe40000.gpu_mali_vulkan (no DDR devfreq on Amlogic)
+
+# ---- Joystick mouse: hold L3+R3 to turn the right stick into a mouse ----
+# Waits for the "GO-Ultra Gamepad" input device by name; init restarts it
+# if it exits. Settings: persist.sys.max3pro.joymouse.*
+service joyMouse /vendor/bin/joyMouse
+    class main
+    user root
+    group root input uhid
+
+# ---- CPU governor (both clusters) ----
+on property:persist.sys.max3pro.cpufreq.governor=*
+    write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor ${persist.sys.max3pro.cpufreq.governor}
+    write /sys/devices/system/cpu/cpufreq/policy2/scaling_governor ${persist.sys.max3pro.cpufreq.governor}
+
+# schedutil's tunables are recreated (at defaults) each time it is selected
+on property:persist.sys.max3pro.cpufreq.governor=schedutil
+    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 0
+    write /sys/devices/system/cpu/cpufreq/policy2/schedutil/rate_limit_us 0
+
+# ---- CPU maximum frequency per cluster (kHz) ----
+on property:persist.sys.max3pro.cpufreq.max_freq.policy0=*
+    write /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq ${persist.sys.max3pro.cpufreq.max_freq.policy0}
+
+on property:persist.sys.max3pro.cpufreq.max_freq.policy2=*
+    write /sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq ${persist.sys.max3pro.cpufreq.max_freq.policy2}
+
+# ---- GPU (Hz) ----
+on property:persist.sys.max3pro.gpufreq.governor=*
+    write /sys/class/devfreq/ffe40000.gpu_mali_vulkan/governor ${persist.sys.max3pro.gpufreq.governor}
+
+on property:persist.sys.max3pro.gpufreq.max_freq=*
+    write /sys/class/devfreq/ffe40000.gpu_mali_vulkan/max_freq ${persist.sys.max3pro.gpufreq.max_freq}
+
+on property:persist.sys.max3pro.gpufreq.min_freq=*
+    write /sys/class/devfreq/ffe40000.gpu_mali_vulkan/min_freq ${persist.sys.max3pro.gpufreq.min_freq}
+
+# ---- Re-apply after boot (init.g12b.rc sets schedutil at "on boot") ----
+on property:sys.boot_completed=1 && property:persist.sys.max3pro.cpufreq.governor=*
+    write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor ${persist.sys.max3pro.cpufreq.governor}
+    write /sys/devices/system/cpu/cpufreq/policy2/scaling_governor ${persist.sys.max3pro.cpufreq.governor}
+    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 0
+    write /sys/devices/system/cpu/cpufreq/policy2/schedutil/rate_limit_us 0
+
+on property:sys.boot_completed=1 && property:persist.sys.max3pro.cpufreq.max_freq.policy0=*
+    write /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq ${persist.sys.max3pro.cpufreq.max_freq.policy0}
+
+on property:sys.boot_completed=1 && property:persist.sys.max3pro.cpufreq.max_freq.policy2=*
+    write /sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq ${persist.sys.max3pro.cpufreq.max_freq.policy2}
+
+# ---- HDMI colour format ----
+# Handheld Settings > HDMI settings > Colour format: auto, yuv444, yuv422 or
+# yuv420. The kernel prefers that encoding when the display and the mode
+# support it, and sets a running HDMI output up again when it changes.
+on property:persist.sys.max3pro.hdmi.color_format=*
+    write /sys/module/meson_drm/parameters/hdmi_color_format ${persist.sys.max3pro.hdmi.color_format}
+
+# ---- zram + RAM extension ----
+# After boot, as on Pixel: the writeback file lives in /data/per_boot, which
+# exists only after post-fs-data. persist.sys.max3pro.ext_ram (none, 256,
+# 512, 1024, 2048; default 512 from device.mk) picks
+# /vendor/etc/fstab.zram.<value>; Handheld Settings shows the size in use
+# from vendor.max3pro.ext_ram.active.
+on property:sys.boot_completed=1
+    swapon_all /vendor/etc/fstab.zram.${persist.sys.max3pro.ext_ram:-512}
+    setprop vendor.max3pro.ext_ram.active ${persist.sys.max3pro.ext_ram:-512}
+
+# ---- Low-latency audio ----
+# Handheld Settings > Audio > Low-latency audio sets
+# persist.sys.max3pro.audio.low_latency (read by the audio HAL when an output
+# opens), then bumps sys.max3pro.audio.apply. Restarting the HAL restarts
+# audioserver too (onrestart), which reopens the primary output with the new
+# buffer size. sys.max3pro.audio.apply is not persistent: no restart at boot.
+on property:sys.max3pro.audio.apply=*
+    restart vendor.audio-hal-aidl

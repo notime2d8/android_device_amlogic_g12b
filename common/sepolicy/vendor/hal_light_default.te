@@ -1,0 +1,10 @@
+#============= hal_light_default ==============
+allow hal_light_default sysfs:file { open write };
+
+allow hal_light_default led_device:chr_file { ioctl open read write };
+
+# ---- handheld ----
+# Backlight brightness for the lights HAL
+allow hal_light_default sysfs_leds:dir r_dir_perms;
+allow hal_light_default sysfs_leds:file rw_file_perms;
+allow hal_light_default sysfs:dir r_dir_perms;

@@ -1,0 +1,294 @@
+From fefe8bf92554beaeffcd4cbd355574c87c843e99 Mon Sep 17 00:00:00 2001
+From: max3pro <max3pro@localhost>
+Date: Fri, 6 Nov 2026 03:42:16 +0000
+Subject: [PATCH 1/3] gralloc: build rules for Android 15, 16 and 17
+
+configure takes ANDROID_15=y, ANDROID_16=y and ANDROID_17=y, and
+build_compatibility has the matching Android.bp.disabled.<version>:
+the Android 14 rules with the current graphics.common NDK library and
+the platform API level, as in Arm's r54p2 (15, 16) and r56p0 (17).
+---
+ .../Android.bp.disabled.15                    | 78 +++++++++++++++++++
+ .../Android.bp.disabled.16                    | 78 +++++++++++++++++++
+ .../Android.bp.disabled.17                    | 78 +++++++++++++++++++
+ product/wsialloc/android/configure            |  9 +++
+ 4 files changed, 243 insertions(+)
+ create mode 100644 product/wsialloc/android/build_compatibility/Android.bp.disabled.15
+ create mode 100644 product/wsialloc/android/build_compatibility/Android.bp.disabled.16
+ create mode 100644 product/wsialloc/android/build_compatibility/Android.bp.disabled.17
+
+diff --git a/product/wsialloc/android/build_compatibility/Android.bp.disabled.15 b/product/wsialloc/android/build_compatibility/Android.bp.disabled.15
+new file mode 100644
+index 0000000..79dea69
+--- /dev/null
++++ b/product/wsialloc/android/build_compatibility/Android.bp.disabled.15
+@@ -0,0 +1,78 @@
++/*
++ * Copyright (C) 2022-2024 Arm Limited.
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++cc_defaults {
++    name: "android_hardware_graphics_common_defaults",
++    defaults: [
++        "android.hardware.graphics.common-ndk_shared",
++    ],
++}
++
++cc_defaults {
++    name: "arm_gralloc_platform_flags",
++    cflags: [
++        "-DPLATFORM_API_LEVEL=35"
++    ],
++}
++
++cc_defaults {
++    name: "arm_gralloc_uses_aidl_defaults",
++    defaults: [
++        "android_hardware_graphics_common_defaults",
++    ],
++    shared_libs: [
++        "arm.graphics-V@ARM_GRAPHICS_PACKAGE_VERSION@-ndk",
++    ],
++    export_shared_lib_headers: ["arm.graphics-V@ARM_GRAPHICS_PACKAGE_VERSION@-ndk"],
++}
++
++cc_defaults {
++    name: "arm_gralloc_capabilities_version_specifics",
++    header_libs: [
++        "libxsdc-utils",
++    ],
++}
++
++cc_defaults {
++    name: "arm_gralloc_xml_configuation_version_specifics",
++    header_libs: [
++        "libxsdc-utils",
++    ],
++    export_header_lib_headers: [
++        "libxsdc-utils",
++    ],
++}
++
++cc_defaults {
++    name: "gralloc_allocator_platform_dependencies",
++    shared_libs: [
++        "android.hardware.graphics.allocator-V2-ndk",
++    ],
++}
++
++cc_defaults {
++    name: "arm_drm_hwcomposer_mapper_dependencies",
++    header_libs: [
++        "libimapper_stablec",
++        "libimapper_providerutils",
++    ],
++    shared_libs: [
++        "android.hardware.graphics.mapper@4.0",
++        "android.hardware.graphics.allocator-V2-ndk",
++        "libbinder_ndk",
++    ],
++}
+diff --git a/product/wsialloc/android/build_compatibility/Android.bp.disabled.16 b/product/wsialloc/android/build_compatibility/Android.bp.disabled.16
+new file mode 100644
+index 0000000..406f911
+--- /dev/null
++++ b/product/wsialloc/android/build_compatibility/Android.bp.disabled.16
+@@ -0,0 +1,78 @@
++/*
++ * Copyright (C) 2022-2024 Arm Limited.
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++cc_defaults {
++    name: "android_hardware_graphics_common_defaults",
++    defaults: [
++        "android.hardware.graphics.common-ndk_shared",
++    ],
++}
++
++cc_defaults {
++    name: "arm_gralloc_platform_flags",
++    cflags: [
++        "-DPLATFORM_API_LEVEL=36"
++    ],
++}
++
++cc_defaults {
++    name: "arm_gralloc_uses_aidl_defaults",
++    defaults: [
++        "android_hardware_graphics_common_defaults",
++    ],
++    shared_libs: [
++        "arm.graphics-V@ARM_GRAPHICS_PACKAGE_VERSION@-ndk",
++    ],
++    export_shared_lib_headers: ["arm.graphics-V@ARM_GRAPHICS_PACKAGE_VERSION@-ndk"],
++}
++
++cc_defaults {
++    name: "arm_gralloc_capabilities_version_specifics",
++    header_libs: [
++        "libxsdc-utils",
++    ],
++}
++
++cc_defaults {
++    name: "arm_gralloc_xml_configuation_version_specifics",
++    header_libs: [
++        "libxsdc-utils",
++    ],
++    export_header_lib_headers: [
++        "libxsdc-utils",
++    ],
++}
++
++cc_defaults {
++    name: "gralloc_allocator_platform_dependencies",
++    shared_libs: [
++        "android.hardware.graphics.allocator-V2-ndk",
++    ],
++}
++
++cc_defaults {
++    name: "arm_drm_hwcomposer_mapper_dependencies",
++    header_libs: [
++        "libimapper_stablec",
++        "libimapper_providerutils",
++    ],
++    shared_libs: [
++        "android.hardware.graphics.mapper@4.0",
++        "android.hardware.graphics.allocator-V2-ndk",
++        "libbinder_ndk",
++    ],
++}
+diff --git a/product/wsialloc/android/build_compatibility/Android.bp.disabled.17 b/product/wsialloc/android/build_compatibility/Android.bp.disabled.17
+new file mode 100644
+index 0000000..9b767b1
+--- /dev/null
++++ b/product/wsialloc/android/build_compatibility/Android.bp.disabled.17
+@@ -0,0 +1,78 @@
++/*
++ * Copyright (C) 2022-2024 Arm Limited.
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++cc_defaults {
++    name: "android_hardware_graphics_common_defaults",
++    defaults: [
++        "android.hardware.graphics.common-ndk_shared",
++    ],
++}
++
++cc_defaults {
++    name: "arm_gralloc_platform_flags",
++    cflags: [
++        "-DPLATFORM_API_LEVEL=37"
++    ],
++}
++
++cc_defaults {
++    name: "arm_gralloc_uses_aidl_defaults",
++    defaults: [
++        "android_hardware_graphics_common_defaults",
++    ],
++    shared_libs: [
++        "arm.graphics-V@ARM_GRAPHICS_PACKAGE_VERSION@-ndk",
++    ],
++    export_shared_lib_headers: ["arm.graphics-V@ARM_GRAPHICS_PACKAGE_VERSION@-ndk"],
++}
++
++cc_defaults {
++    name: "arm_gralloc_capabilities_version_specifics",
++    header_libs: [
++        "libxsdc-utils",
++    ],
++}
++
++cc_defaults {
++    name: "arm_gralloc_xml_configuation_version_specifics",
++    header_libs: [
++        "libxsdc-utils",
++    ],
++    export_header_lib_headers: [
++        "libxsdc-utils",
++    ],
++}
++
++cc_defaults {
++    name: "gralloc_allocator_platform_dependencies",
++    shared_libs: [
++        "android.hardware.graphics.allocator-V2-ndk",
++    ],
++}
++
++cc_defaults {
++    name: "arm_drm_hwcomposer_mapper_dependencies",
++    header_libs: [
++        "libimapper_stablec",
++        "libimapper_providerutils",
++    ],
++    shared_libs: [
++        "android.hardware.graphics.mapper@4.0",
++        "android.hardware.graphics.allocator-V2-ndk",
++        "libbinder_ndk",
++    ],
++}
+diff --git a/product/wsialloc/android/configure b/product/wsialloc/android/configure
+index 12af0b6..77199c4 100755
+--- a/product/wsialloc/android/configure
++++ b/product/wsialloc/android/configure
+@@ -63,6 +63,15 @@ for arg in "$@"; do
+ 	ANDROID_14=y)
+ 		SELECTED_PLATFORM=14
+ 		;;
++	ANDROID_15=y)
++		SELECTED_PLATFORM=15
++		;;
++	ANDROID_16=y)
++		SELECTED_PLATFORM=16
++		;;
++	ANDROID_17=y)
++		SELECTED_PLATFORM=17
++		;;
+ 	DEBUG=y)
+ 		TARGET_BUILD="debug"
+ 		;;
+-- 
+2.43.0
+

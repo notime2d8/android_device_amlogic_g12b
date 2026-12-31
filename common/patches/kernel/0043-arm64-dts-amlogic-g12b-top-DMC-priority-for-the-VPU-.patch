@@ -1,0 +1,43 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] arm64: dts: amlogic: g12b: top DMC priority for the VPU read
+ ports
+
+Enable the DMC port-priority node on every G12B board and give the VPU
+read ports 16, 17 and 18 (OSD and video scanout) the top weight, 7. The
+firmware leaves every port at 0, so a busy decoder, GPU or GE2D could
+starve scanout and underflow the display FIFOs, most of all at 4K
+HDMI. A board that raises another port restates these three in its own
+list, keeping them above it.
+
+From Libre Computer linux-6.18.y-lc-20261109 (78e686f66b91).
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/amlogic/meson-g12b.dtsi | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/amlogic/meson-g12b.dtsi b/arch/arm64/boot/dts/amlogic/meson-g12b.dtsi
+index b76330718..2d05334da 100644
+--- a/arch/arm64/boot/dts/amlogic/meson-g12b.dtsi
++++ b/arch/arm64/boot/dts/amlogic/meson-g12b.dtsi
+@@ -198,14 +198,15 @@ &pmu {
+ &dmc {
+ 	/*
+ 	 * The DMC's per-port channel-control window (DMC_AM0_CHAN_CTRL at word
+-	 * 0x60 through DMC_AXI11_HOLD_CTRL at 0xad). Disabled here: a board
+-	 * that raises a port's arbitration priority enables it and lists the
+-	 * ports; every other board keeps the firmware default of 0 everywhere.
++	 * 0x60 through DMC_AXI11_HOLD_CTRL at 0xad). Scanout cannot wait, so
++	 * every G12B board gives the VPU read ports (16/17/18) the top weight;
++	 * the firmware leaves every port at 0. A board that raises another port
++	 * restates these three in its own list, keeping them above it.
+ 	 */
+ 	dmc_qos: qos@180 {
+ 		compatible = "amlogic,g12b-dmc-port-priority";
+ 		reg = <0x0 0x180 0x0 0x140>;
+-		status = "disabled";
++		amlogic,port-priority = <16 7>, <17 7>, <18 7>;
+ 	};
+ };
+ 

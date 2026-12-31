@@ -1,0 +1,47 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] gralloc: NV12 layout for the Meson codecs
+
+- Encoder: allocate full 16-row luma blocks and put chroma after them. The requested height is
+  kept.
+- Decoder: align rows to 64 bytes, as the hardware writes them, instead of Mali's 128. The
+  difference corrupted video such as 320x240.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/product/wsialloc/android/src/core/buffer_allocation.cpp b/product/wsialloc/android/src/core/buffer_allocation.cpp
+index 3e8f1a061..7ad815194 100644
+--- a/product/wsialloc/android/src/core/buffer_allocation.cpp
++++ b/product/wsialloc/android/src/core/buffer_allocation.cpp
+@@ -454,6 +454,15 @@ int mali_gralloc_derive_format_and_size(buffer_descriptor_t *descriptor)
+ 	 * based on AFBC alignment requirements and, for YUV, the plane properties.
+ 	 */
+ 	mali_gralloc_adjust_dimensions(descriptor->alloc_format, usage, &alloc_width, &alloc_height);
++	if ((usage & GRALLOC_USAGE_HW_VIDEO_ENCODER) &&
++	    descriptor->alloc_format.get_base() == MALI_GRALLOC_FORMAT_INTERNAL_NV12 &&
++	    !descriptor->alloc_format.is_afbc())
++	{
++		/* Meson's encoder reads complete macroblock rows. Keep the visible
++		 * descriptor height, but place chroma after the padded luma plane.
++		 */
++		alloc_height = GRALLOC_ALIGN(alloc_height, 16);
++	}
+ 
+ 	mali_libformat_allocation allocation;
+ 	mali_libformat_layout layout;
+@@ -488,6 +497,14 @@ int mali_gralloc_derive_format_and_size(buffer_descriptor_t *descriptor)
+ 		return -EINVAL;
+ 	}
+ 
++	if ((usage & GRALLOC_USAGE_DECODER) && drm_format_fourcc == DRM_FORMAT_NV12 &&
++	    drm_format_modifier == DRM_FORMAT_MOD_LINEAR)
++	{
++		/* Meson VDEC writes linear NV12 with a 64-byte aligned stride. */
++		stride_alignment[0] = 64;
++		stride_alignment[1] = 64;
++	}
++
+ 	if (format_info->id == MALI_GRALLOC_FORMAT_INTERNAL_YV12 && has_gpu_usage && has_cpu_usage)
+ 	{
+ 		/*

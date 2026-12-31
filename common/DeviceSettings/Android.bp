@@ -1,0 +1,49 @@
+/*
+ * Copyright (C) 2023-2025 The LineageOS Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Handheld Settings (performance, status line, charge limit, RAM extension,
+// right-stick mouse, HDMI controls), from device/rockchip/common/handheld.
+// CPU clusters, the GPU devfreq node, the lid and joyMouse are detected at
+// runtime; on the RGB10 Max 3 Pro there is no lid and no DDR devfreq, so those
+// settings don't show.
+android_app {
+    name: "DeviceSettings",
+    
+    manifest: "AndroidManifest.xml",
+    init_rc: ["init.handheld.cpu.rc"],
+    srcs: [
+        "src/**/*.java",
+    ],
+    resource_dirs: [
+        "res",
+    ],
+    platform_apis: true,
+    certificate: "platform",
+    optimize: {
+        proguard_flags_files: ["proguard.flags"],
+    },
+    privileged: true,
+    privapp_allowlist: "org.lineageos.settings.device.xml",
+    static_libs: [
+        "androidx.preference_preference",
+        "androidx.appcompat_appcompat",
+        "org.lineageos.settings.resources",
+        "org.lineageos.platform.internal",
+        "androidx.core_core",
+        "com.google.android.material_material",
+    ],
+}
+

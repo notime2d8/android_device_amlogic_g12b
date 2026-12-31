@@ -1,0 +1,6 @@
+# zram for the RGB10 Max 3 Pro (2 GB RAM): 75% of RAM, zstd, automatic compression
+# streams, 512 MB writeback file in /data/per_boot.
+# Picked by persist.sys.max3pro.ext_ram (Handheld Settings > RAM extension),
+# see init.g12b.handheld.rc.
+#<src>              <mnt_point>  <type>  <mnt_flags>  <fs_mgr_flags>
+/dev/block/zram0    none         swap    defaults     zramsize=75%,zram_backingdev_size=512M

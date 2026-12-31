@@ -1,0 +1,205 @@
+# Project: external/v4l2_codec2
+# Group: default
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] Prefer single-buffer NV12 with Arm gralloc
+
+Arm gralloc stores pixel data in one DMA-buf plus a metadata FD. Select
+single-buffer NV12 when enabled by the device, preserve its coded plane
+geometry, and negotiate encoder stride and padded height using
+the actual VIDEO_ENCODER allocation constraints. Account for stride in
+single-buffer payload lengths and retain rejected-buffer diagnostics.
+
+--- a/v4l2/V4L2Device.cpp
++++ b/v4l2/V4L2Device.cpp
+@@ -13,6 +13,7 @@
+ #include <v4l2_codec2/v4l2/V4L2Device.h>
+ 
+ #include <fcntl.h>
++#include <cutils/properties.h>
+ #include <inttypes.h>
+ #include <linux/media.h>
+ #include <linux/videodev2.h>
+@@ -946,7 +947,12 @@
+ 
+     int ret = mDevice->ioctl(VIDIOC_QBUF, v4l2Buffer);
+     if (ret) {
+-        ALOGEQ("VIDIOC_QBUF failed");
++        ALOGEQ("VIDIOC_QBUF failed: %s", strerror(errno));
++        for (uint32_t i = 0; i < v4l2Buffer->length; ++i) {
++            const auto& plane = v4l2Buffer->m.planes[i];
++            ALOGEQ("plane %u: fd=%d length=%u bytesused=%u offset=%u", i,
++                   plane.m.fd, plane.length, plane.bytesused, plane.data_offset);
++        }
+         return false;
+     }
+ 
+@@ -1278,6 +1284,10 @@
+ }
+ 
+ std::vector<uint32_t> V4L2Device::preferredInputFormat(Type type) {
++    if (type == Type::kEncoder &&
++        property_get_bool("ro.vendor.v4l2_codec2.prefer_single_buffer_nv12", false)) {
++        return {V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12M};
++    }
+     if (type == Type::kEncoder) return {V4L2_PIX_FMT_NV12M, V4L2_PIX_FMT_NV12};
+ 
+     return {};
+@@ -2217,6 +2227,15 @@
+         pixelFormats.push_back(fmtDesc.pixelformat);
+     }
+ 
++    // Arm gralloc stores NV12 in one DMA-buf followed by a metadata FD.
++    // NV12M's one-FD-per-plane path would import that metadata as chroma.
++    // Prefer the driver's single-memory-plane NV12 API on such platforms.
++    if (property_get_bool("ro.vendor.v4l2_codec2.prefer_single_buffer_nv12", false)) {
++        auto nv12 = std::find(pixelFormats.begin(), pixelFormats.end(), V4L2_PIX_FMT_NV12);
++        if (nv12 != pixelFormats.end()) {
++            std::rotate(pixelFormats.begin(), nv12, std::next(nv12));
++        }
++    }
+     return pixelFormats;
+ }
+ 
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -6,9 +6,12 @@
+ #define ATRACE_TAG ATRACE_TAG_VIDEO
+ #define LOG_TAG "V4L2Decoder"
+ 
++#include <cutils/properties.h>
++
+ #include <v4l2_codec2/v4l2/V4L2Decoder.h>
+ 
+ #include <stdint.h>
++#include <android/hardware/graphics/common/1.0/types.h>
+ 
+ #include <algorithm>
+ #include <vector>
+@@ -244,7 +247,8 @@
+     mInitialEosBuffer =
+             new GraphicBuffer(mCodedSize.getWidth(), mCodedSize.getHeight(),
+                               static_cast<PixelFormat>(HalPixelFormat::YCBCR_420_888),
+-                              GraphicBuffer::USAGE_HW_VIDEO_ENCODER, "V4L2DecodeComponent");
++                              static_cast<uint64_t>(hardware::graphics::common::V1_0::BufferUsage::VIDEO_DECODER),
++                              "V4L2DecodeComponent");
+ 
+     if (mInitialEosBuffer->initCheck() != NO_ERROR) {
+         return false;
+@@ -316,6 +320,12 @@
+         return false;
+     }
+     mCodedSize.set(adjustedFormat->fmt.pix_mp.width, adjustedFormat->fmt.pix_mp.height);
++    if (property_get_bool("ro.vendor.v4l2_codec2.prefer_single_buffer_nv12", false)) {
++        // Keep the image plane offsets derived from coded geometry. Meson's
++        // sizeimage includes a 64-KiB reservation, not extra pixel rows;
++        // gralloc supplies that storage as a tail without moving chroma.
++        mCodedSize.width = adjustedFormat->fmt.pix_mp.plane_fmt[0].bytesperline;
++    }
+     mVisibleRect = getVisibleRect(mCodedSize);
+ 
+     ALOGI("Need %zu output buffers. coded size: %s, visible rect: %s", *numOutputBuffers,
+--- a/v4l2/V4L2Encoder.cpp
++++ b/v4l2/V4L2Encoder.cpp
+@@ -4,6 +4,8 @@
+ 
+ //#define LOG_NDEBUG 0
+ #define LOG_TAG "V4L2Encoder"
++
++#include <cutils/properties.h>
+ 
+ #include <v4l2_codec2/v4l2/V4L2Encoder.h>
+ 
+@@ -466,9 +468,17 @@
+ 
+     // First try to use the requested pixel format directly.
+     std::optional<struct v4l2_format> format;
+-    auto fourcc = Fourcc::fromVideoPixelFormat(inputFormat, false);
++    const bool singleBufferNv12 = inputFormat == VideoPixelFormat::NV12 &&
++            property_get_bool("ro.vendor.v4l2_codec2.prefer_single_buffer_nv12", false);
++    auto fourcc = Fourcc::fromVideoPixelFormat(inputFormat, singleBufferNv12);
+     if (fourcc) {
+-        format = mInputQueue->setFormat(fourcc->toV4L2PixFmt(), mVisibleSize, 0, stride);
++        ui::Size bufferSize = mVisibleSize;
++        if (singleBufferNv12) {
++            // Arm NV12 places chroma after a 16-row-aligned luma allocation.
++            // Keep the visible rectangle separate (e.g. 1080 in 1088 rows).
++            bufferSize.height = (bufferSize.height + 15) & ~15;
++        }
++        format = mInputQueue->setFormat(fourcc->toV4L2PixFmt(), bufferSize, 0, stride);
+     }
+ 
+     // If the device doesn't support the requested input format we'll try the device's preferred
+@@ -788,7 +798,9 @@
+         ALOG_ASSERT(!planes.empty());
+         // If the input format is single-planar, then we only submit one buffer which contains
+         // all the color planes.
+-        size_t bytesUsed = allocationSize(format, mInputLayout->mCodedSize);
++        // sizeimage includes the negotiated row stride and padding, unlike
++        // the visible pixel area. vb2 validates this length for DMA-buf import.
++        size_t bytesUsed = mInputLayout->mPlanes[0].mSize;
+ 
+         // TODO(crbug.com/901264): The way to pass an offset within a DMA-buf is not defined
+         // in V4L2 specification, so we abuse data_offset for now. Fix it when we have the
+@@ -950,6 +962,11 @@
+             C2ConstLinearBlock constBlock = bitstreamBuffer->dmabuf->share(
+                     bitstreamBuffer->dmabuf->offset(), encodedDataSize, C2Fence());
+             C2ReadView readView = constBlock.map().get();
++            if (readView.error() != C2_OK || !readView.data()) {
++                ALOGE("Failed to map encoded data for SPS/PPS: %d", readView.error());
++                onError();
++                return false;
++            }
+             extractSPSPPS(readView.data(), encodedDataSize, &mCachedSPS, &mCachedPPS);
+             mOutputBufferDoneCb.Run(encodedDataSize, timestamp.InMicroseconds(),
+                                     buffer->isKeyframe(), std::move(bitstreamBuffer));
+@@ -960,6 +977,11 @@
+             C2ConstLinearBlock constBlock = bitstreamBuffer->dmabuf->share(
+                     bitstreamBuffer->dmabuf->offset(), encodedDataSize, C2Fence());
+             C2ReadView readView = constBlock.map().get();
++            if (readView.error() != C2_OK || !readView.data()) {
++                ALOGE("Failed to map encoded IDR data: %d", readView.error());
++                onError();
++                return false;
++            }
+ 
+             // Allocate a new buffer to copy the data with prepended SPS and PPS into.
+             std::unique_ptr<BitstreamBuffer> prependedBitstreamBuffer;
+@@ -970,6 +992,11 @@
+                 return false;
+             }
+             C2WriteView writeView = prependedBitstreamBuffer->dmabuf->map().get();
++            if (writeView.error() != C2_OK || !writeView.data()) {
++                ALOGE("Failed to map SPS/PPS output: %d", writeView.error());
++                onError();
++                return false;
++            }
+ 
+             // If there is not enough space in the output buffer just return the original buffer.
+             size_t newSize = prependSPSPPSToIDR(readView.data(), encodedDataSize, writeView.data(),
+--- a/components/EncodeComponent.cpp
++++ b/components/EncodeComponent.cpp
+@@ -160,7 +160,9 @@
+ 
+     std::shared_ptr<C2GraphicBlock> block;
+     status = pool->fetchGraphicBlock(size.width, size.height, static_cast<uint32_t>(halFormat),
+-                                     C2MemoryUsage(C2MemoryUsage::CPU_READ), &block);
++                                     C2MemoryUsage(C2MemoryUsage::CPU_READ |
++                                                   static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER)),
++                                     &block);
+     if (status != C2_OK) {
+         ALOGE("Failed to fetch graphic block (err=%d)", status);
+         return std::nullopt;
+@@ -814,11 +816,13 @@
+     c2_status_t status = mOutputBlockPool->fetchLinearBlock(
+             size,
+             C2MemoryUsage(C2MemoryUsage::CPU_READ |
++                          C2MemoryUsage::CPU_WRITE |
+                           static_cast<uint64_t>(BufferUsage::VIDEO_ENCODER)),
+             &block);
+     if (status != C2_OK) {
+         ALOGE("Failed to fetch linear block (error: %d)", status);
+         reportError(status);
++        return;
+     }
+ 
+     *buffer = std::make_unique<BitstreamBuffer>(std::move(block), 0, size);

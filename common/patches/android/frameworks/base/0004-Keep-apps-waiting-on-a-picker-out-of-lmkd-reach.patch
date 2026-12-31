@@ -1,0 +1,161 @@
+# Project: frameworks/base
+# Group: perf
+# Label: An app waiting for a file picker / chooser result is ranked with the visible task, so lmkd does not kill e.g. an emulator while its folder picker is open (GammaOS). Important on 2 GB.
+# Source: losrock patches (Miyoo Flip), rebased onto los17 (OomAdjuster is in am/psc/ here)
+#
+diff --git a/services/core/java/com/android/server/am/psc/OomAdjuster.java b/services/core/java/com/android/server/am/psc/OomAdjuster.java
+index f927002..69d37da 100644
+--- a/services/core/java/com/android/server/am/psc/OomAdjuster.java
++++ b/services/core/java/com/android/server/am/psc/OomAdjuster.java
+@@ -136,6 +136,7 @@ import static com.android.server.wm.ActivityTaskManagerDebugConfig.DEBUG_SWITCH;
+ import static com.android.server.wm.WindowProcessController.ACTIVITY_STATE_FLAG_IS_PAUSING_OR_PAUSED;
+ import static com.android.server.wm.WindowProcessController.ACTIVITY_STATE_FLAG_IS_STOPPING;
+ import static com.android.server.wm.WindowProcessController.ACTIVITY_STATE_FLAG_IS_STOPPING_FINISHING;
++import static com.android.server.wm.WindowProcessController.ACTIVITY_STATE_FLAG_IS_AWAITING_RESULT;
+ import static com.android.server.wm.WindowProcessController.ACTIVITY_STATE_FLAG_IS_VISIBLE;
+ import static com.android.server.wm.WindowProcessController.ACTIVITY_STATE_FLAG_MASK_MIN_TASK_LAYER;
+ 
+@@ -1759,6 +1760,10 @@ public abstract class OomAdjuster {
+                 final long ts = mApp.getPerceptibleTaskStoppedTimeMillis();
+                 onOtherActivity(ts);
+             }
++            if ((flags & ACTIVITY_STATE_FLAG_IS_VISIBLE) == 0
++                    && (flags & ACTIVITY_STATE_FLAG_IS_AWAITING_RESULT) != 0) {
++                onAwaitingResultActivity();
++            }
+ 
+             if (Flags.oomadjusterVisLaddering() && Flags.removeLruSpamPrevention()) {
+                 // Do nothing.
+@@ -1844,6 +1849,21 @@ public abstract class OomAdjuster {
+             mHasVisibleActivities = true;
+         }
+ 
++        /**
++         * losrock (from GammaOS): the process waits for the result of the visible top of its
++         * task (a file picker or chooser), so rank it with the visible task to keep lmkd off it.
++         * The process state is left as the activity state set it.
++         */
++        void onAwaitingResultActivity() {
++            if (mAdj > VISIBLE_APP_ADJ) {
++                mAdj = VISIBLE_APP_ADJ;
++                mAdjType = "await-result";
++                if (mReportDebugMsgs) {
++                    reportOomAdjMessageLocked(TAG_OOM_ADJ, "Raise adj to await-result: " + mApp);
++                }
++            }
++        }
++
+         void onPausedActivity() {
+             if (mAdj > PERCEPTIBLE_APP_ADJ) {
+                 mAdj = PERCEPTIBLE_APP_ADJ;
+diff --git a/services/core/java/com/android/server/wm/ActivityRecord.java b/services/core/java/com/android/server/wm/ActivityRecord.java
+index 15303f7..459e5c0 100644
+--- a/services/core/java/com/android/server/wm/ActivityRecord.java
++++ b/services/core/java/com/android/server/wm/ActivityRecord.java
+@@ -5751,6 +5751,13 @@ final class ActivityRecord extends WindowToken {
+         if (app != null) {
+             mTaskSupervisor.onProcessActivityStateChanged(app, false /* forceBatch */);
+         }
++        // losrock (from GammaOS): the activity waiting for this one's result takes its priority
++        // from it (see WindowProcessController#isAwaitingResultFromVisibleTop), so re-evaluate
++        // that process too. The constructor sets the first state before mTaskSupervisor is set.
++        if (mTaskSupervisor != null && resultTo != null && resultTo.app != null
++                && resultTo.app != app) {
++            mTaskSupervisor.onProcessActivityStateChanged(resultTo.app, false /* forceBatch */);
++        }
+ 
+         switch (state) {
+             case RESUMED:
+diff --git a/services/core/java/com/android/server/wm/WindowProcessController.java b/services/core/java/com/android/server/wm/WindowProcessController.java
+index 845d861..8daa8cf 100644
+--- a/services/core/java/com/android/server/wm/WindowProcessController.java
++++ b/services/core/java/com/android/server/wm/WindowProcessController.java
+@@ -365,6 +365,10 @@ public class WindowProcessController extends ConfigurationContainer<Configuratio
+     public static final int ACTIVITY_STATE_FLAG_PERCEPTIBLE_FREEFORM = 1 << 24;
+     public static final int ACTIVITY_STATE_FLAG_VISIBLE_MULTI_WINDOW_MODE = 1 << 25;
+     public static final int ACTIVITY_STATE_FLAG_OCCLUDED_FREEFORM = 1 << 26;
++    // losrock (from GammaOS): an invisible activity of this process is waiting for the result of
++    // the visible top activity of its task, which runs in another process (a file picker or the
++    // share chooser it started for a result).
++    public static final int ACTIVITY_STATE_FLAG_IS_AWAITING_RESULT = 1 << 27;
+     public static final int ACTIVITY_STATE_FLAG_MASK_MIN_TASK_LAYER = 0x0000ffff;
+ 
+     /**
+@@ -1287,6 +1291,21 @@ public class WindowProcessController extends ConfigurationContainer<Configuratio
+         return mPerceptibleTaskStoppedTimeMillis;
+     }
+ 
++    /**
++     * losrock (from GammaOS): true when {@code r} is not visible but the top activity of its
++     * task, which belongs to another process and is on screen, will deliver its result to
++     * {@code r}: the app is waiting on a picker or chooser it started for a result
++     * (FLAG_ACTIVITY_FORWARD_RESULT keeps {@code resultTo} pointing at the original caller across
++     * the chooser).
++     */
++    private boolean isAwaitingResultFromVisibleTop(ActivityRecord r, Task task) {
++        if (!task.isVisibleRequested()) {
++            return false;
++        }
++        final ActivityRecord top = task.getTopNonFinishingActivity();
++        return top != null && top != r && top.resultTo == r && top.app != this;
++    }
++
+     void computeProcessActivityState() {
+         // Since there could be more than one activities in a process record, we don't need to
+         // compute the OomAdj with each of them, just need to find out the activity with the
+@@ -1295,6 +1314,7 @@ public class WindowProcessController extends ConfigurationContainer<Configuratio
+         boolean allStoppingFinishing = true;
+         boolean visible = false;
+         boolean hasResumedFreeform = false;
++        boolean awaitingResult = false;
+         int minTaskLayer = Integer.MAX_VALUE;
+         int stateFlags = 0;
+         int nonOccludedRatio = 0;
+@@ -1338,7 +1358,25 @@ public class WindowProcessController extends ConfigurationContainer<Configuratio
+                 // continue the loop, in case there are multiple visible activities in
+                 // this process, we'd find out the one with the minimal layer, thus it'll
+                 // get a higher adj score.
+-            } else if (!visible && bestInvisibleState != PAUSING) {
++                continue;
++            }
++            // losrock (from GammaOS): an app waiting for the result of the activity on top of its
++            // task (a file picker, the share chooser) is part of what the user is doing, so it is
++            // ranked with the visible task instead of as a stopped or cached process. Otherwise
++            // lmkd can kill e.g. an emulator while its "choose ROM folder" picker is open and the
++            // pick returns to nothing. Only the oom adj is raised (see OomAdjuster); the process
++            // state stays that of a stopped activity, so no while-in-use capability comes with it.
++            final boolean awaiting = isAwaitingResultFromVisibleTop(r, task);
++            if (awaiting) {
++                awaitingResult = true;
++                if (minTaskLayer > 0) {
++                    final int layer = task.mLayerRank;
++                    if (layer >= 0 && minTaskLayer > layer) {
++                        minTaskLayer = layer;
++                    }
++                }
++            }
++            if (!visible && bestInvisibleState != PAUSING) {
+                 // Also check RESUMED in case the activity is pending to be stopped by
+                 // ActivityRecord#makeInvisible.
+                 if (state == PAUSING || state == RESUMED) {
+@@ -1354,6 +1392,10 @@ public class WindowProcessController extends ConfigurationContainer<Configuratio
+                     bestInvisibleState = STOPPING;
+                     // Not "finishing" if any of activity isn't finishing.
+                     allStoppingFinishing &= r.finishing;
++                } else if (awaiting) {
++                    // losrock: never treat the waiting app as cached.
++                    bestInvisibleState = STOPPING;
++                    allStoppingFinishing = false;
+                 } else if (bestInvisibleState == DESTROYED && state == STOPPED) {
+                     if (task.mIsPerceptible) {
+                         perceptibleTaskStoppedTimeMillis =
+@@ -1396,6 +1438,9 @@ public class WindowProcessController extends ConfigurationContainer<Configuratio
+                 stateFlags |= ACTIVITY_STATE_FLAG_IS_STOPPING_FINISHING;
+             }
+         }
++        if (!visible && awaitingResult) {
++            stateFlags |= ACTIVITY_STATE_FLAG_IS_AWAITING_RESULT;
++        }
+         mActivityStateFlags = stateFlags;
+         mPerceptibleTaskStoppedTimeMillis = perceptibleTaskStoppedTimeMillis;
+         mAtm.mActivityStateUpdater.setActivityStateAsync(mOwner, stateFlags,

@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Copyright (C) 2019 The Android Open Source Project
+     Copyright (C) 2026 The LineageOS Project
+
+     Licensed under the Apache License, Version 2.0 (the "License");
+     you may not use this file except in compliance with the License.
+     You may obtain a copy of the License at
+
+          http://www.apache.org/licenses/LICENSE-2.0
+
+     Unless required by applicable law or agreed to in writing, software
+     distributed under the License is distributed on an "AS IS" BASIS,
+     WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+     See the License for the specific language governing permissions and
+     limitations under the License.
+-->
+<!--
+     Read by the AIDL audio HAL. Android prefers headphones, then HDMI, then the
+     speaker. There is no built-in microphone.
+
+     Replaces common/configs/audio/audio_policy_configuration.g12b.xml, which has no
+     HDMI. The HDMI profiles are dynamic: the HAL reads what the display supports.
+       primary output     system mix, 48 kHz stereo
+       hdmi multichannel  LPCM up to 7.1
+       hdmi passthrough   AC-3, E-AC-3 and DTS, wrapped as IEC 61937
+     All three share one PCM, so a direct stream replaces the system mix.
+-->
+<audioPolicyConfiguration version="7.0" xmlns:xi="http://www.w3.org/2001/XInclude">
+    <globalConfiguration speaker_drc_enabled="false"/>
+
+    <modules>
+        <module name="primary" halVersion="3.0">
+            <attachedDevices>
+                <item>Speaker</item>
+            </attachedDevices>
+            <defaultOutputDevice>Speaker</defaultOutputDevice>
+            <mixPorts>
+                <!-- FAST: AudioFlinger runs its FastMixer here when the HAL
+                     gives a low-latency buffer (Handheld Settings, off by
+                     default); with the normal ~85 ms buffer it does not. -->
+                <mixPort name="primary output" role="source"
+                         flags="AUDIO_OUTPUT_FLAG_PRIMARY AUDIO_OUTPUT_FLAG_FAST">
+                    <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                             samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+                </mixPort>
+                <!-- Dynamic: profiles come from the HDMI sink. -->
+                <mixPort name="hdmi multichannel" role="source"
+                         flags="AUDIO_OUTPUT_FLAG_DIRECT"/>
+                <mixPort name="hdmi passthrough" role="source"
+                         flags="AUDIO_OUTPUT_FLAG_DIRECT AUDIO_OUTPUT_FLAG_IEC958_NONAUDIO"/>
+            </mixPorts>
+            <devicePorts>
+                <devicePort tagName="Speaker" role="sink" type="AUDIO_DEVICE_OUT_SPEAKER" address="">
+                    <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                             samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+                </devicePort>
+                <devicePort tagName="Wired Headphones" role="sink" type="AUDIO_DEVICE_OUT_WIRED_HEADPHONE">
+                    <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                             samplingRates="48000" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+                </devicePort>
+                <!-- Dynamic: profiles come from the HDMI sink's ELD. -->
+                <devicePort tagName="HDMI Out" role="sink" type="AUDIO_DEVICE_OUT_AUX_DIGITAL"/>
+            </devicePorts>
+            <routes>
+                <route type="mix" sink="Speaker" sources="primary output"/>
+                <route type="mix" sink="Wired Headphones" sources="primary output"/>
+                <route type="mix" sink="HDMI Out"
+                       sources="primary output,hdmi multichannel,hdmi passthrough"/>
+            </routes>
+        </module>
+
+        <!-- Bluetooth (A2DP, LE) through a USB Bluetooth dongle -->
+        <xi:include href="bluetooth_audio_policy_configuration_7_0.xml"/>
+
+        <!-- USB headsets and DACs -->
+        <xi:include href="usb_audio_policy_configuration.xml"/>
+
+        <!-- Remote Submix (screen recording, casting) -->
+        <xi:include href="r_submix_audio_policy_configuration.xml"/>
+    </modules>
+
+    <xi:include href="audio_policy_volumes.xml"/>
+    <xi:include href="default_volume_tables.xml"/>
+</audioPolicyConfiguration>

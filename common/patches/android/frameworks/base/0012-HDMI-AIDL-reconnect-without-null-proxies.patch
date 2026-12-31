@@ -1,0 +1,97 @@
+# Project: frameworks/base
+# Group: handheld
+# Label: Keep HDMI proxies valid while reconnecting restarted AIDL HALs
+# Source: Max3Pro observed system_server crash during CEC restart/hotplug
+#
+diff --git a/services/core/java/com/android/server/hdmi/HdmiCecController.java b/services/core/java/com/android/server/hdmi/HdmiCecController.java
+--- a/services/core/java/com/android/server/hdmi/HdmiCecController.java
++++ b/services/core/java/com/android/server/hdmi/HdmiCecController.java
+@@ -936,9 +936,9 @@
+ 
+     private static final class NativeWrapperImplAidl
+             implements NativeWrapper, IBinder.DeathRecipient {
+-        private IHdmiCec mHdmiCec;
+-        private IHdmiConnection mHdmiConnection;
+-        @Nullable private HdmiCecCallback mCallback;
++        private volatile IHdmiCec mHdmiCec;
++        private volatile IHdmiConnection mHdmiConnection;
++        @Nullable private volatile HdmiCecCallback mCallback;
+ 
+         private final Object mLock = new Object();
+ 
+@@ -948,44 +948,48 @@
+         }
+ 
+         boolean connectToHal() {
+-            mHdmiCec =
+-                    IHdmiCec.Stub.asInterface(
+-                            ServiceManager.getService(IHdmiCec.DESCRIPTOR + "/default"));
+-            if (mHdmiCec == null) {
+-                HdmiLogger.error("Could not initialize HDMI CEC AIDL HAL");
++            return connectToHal(false);
++        }
++
++        private boolean connectToHal(boolean waitForService) {
++            String cecName = IHdmiCec.DESCRIPTOR + "/default";
++            String connectionName = IHdmiConnection.DESCRIPTOR + "/default";
++            IHdmiCec cec = IHdmiCec.Stub.asInterface(waitForService
++                    ? ServiceManager.waitForDeclaredService(cecName)
++                    : ServiceManager.getService(cecName));
++            IHdmiConnection connection = IHdmiConnection.Stub.asInterface(waitForService
++                    ? ServiceManager.waitForDeclaredService(connectionName)
++                    : ServiceManager.getService(connectionName));
++            if (cec == null || connection == null) {
++                HdmiLogger.error("Could not initialize HDMI CEC/Connection AIDL HALs");
+                 return false;
+             }
+             try {
+-                mHdmiCec.asBinder().linkToDeath(this, 0);
+-            } catch (RemoteException e) {
++                cec.asBinder().linkToDeath(this, 0);
++                connection.asBinder().linkToDeath(this, 0);
++            } catch (RemoteException e) {
++                cec.asBinder().unlinkToDeath(this, 0);
+                 HdmiLogger.error("Couldn't link to death : ", e);
+-            }
+-
+-            mHdmiConnection =
+-                    IHdmiConnection.Stub.asInterface(
+-                            ServiceManager.getService(IHdmiConnection.DESCRIPTOR + "/default"));
+-            if (mHdmiConnection == null) {
+-                HdmiLogger.error("Could not initialize HDMI Connection AIDL HAL");
+                 return false;
+             }
+-            try {
+-                mHdmiConnection.asBinder().linkToDeath(this, 0);
+-            } catch (RemoteException e) {
+-                HdmiLogger.error("Couldn't link to death : ", e);
+-            }
++            // Keep old proxies during reconnection: concurrent hotplug calls
++            // then fail with RemoteException instead of dereferencing null.
++            mHdmiCec = cec;
++            mHdmiConnection = connection;
+             return true;
+         }
+ 
+         @Override
+         public void binderDied() {
+-            // One of the services died, try to reconnect to both.
+-            mHdmiCec.asBinder().unlinkToDeath(this, 0);
+-            mHdmiConnection.asBinder().unlinkToDeath(this, 0);
+-            HdmiLogger.error("HDMI Connection or CEC service died, reconnecting");
+-            connectToHal();
+-            // Reconnect the callback
+-            if (mCallback != null) {
+-                setCallback(mCallback);
++            synchronized (mLock) {
++                if (mHdmiCec != null) mHdmiCec.asBinder().unlinkToDeath(this, 0);
++                if (mHdmiConnection != null) mHdmiConnection.asBinder().unlinkToDeath(this, 0);
++                HdmiLogger.error("HDMI Connection or CEC service died, reconnecting");
++                // getService can return null while init restarts the HAL.
++                // Wait on this binder thread, never the HDMI service thread.
++                if (connectToHal(true) && mCallback != null) {
++                    setCallback(mCallback);
++                }
+             }
+         }
+ 

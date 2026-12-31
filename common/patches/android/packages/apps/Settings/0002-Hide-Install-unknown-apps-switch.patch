@@ -1,0 +1,31 @@
+# Project: packages/apps/Settings
+# Group: handheld
+# Label: App info no longer shows the "Install unknown apps" switch: every app that asks may install APKs (frameworks/base 0010). From losrock.
+# Source: losrock patches (Miyoo Flip), rebased onto los17
+#
+diff --git a/src/com/android/settings/applications/appinfo/ExternalSourceDetailPreferenceController.java b/src/com/android/settings/applications/appinfo/ExternalSourceDetailPreferenceController.java
+index ec2508f..a5e65aa 100644
+--- a/src/com/android/settings/applications/appinfo/ExternalSourceDetailPreferenceController.java
++++ b/src/com/android/settings/applications/appinfo/ExternalSourceDetailPreferenceController.java
+@@ -18,7 +18,6 @@ package com.android.settings.applications.appinfo;
+ 
+ import android.content.Context;
+ import android.content.pm.PackageInfo;
+-import android.os.UserManager;
+ 
+ import androidx.annotation.VisibleForTesting;
+ import androidx.preference.Preference;
+@@ -36,10 +35,9 @@ public class ExternalSourceDetailPreferenceController extends AppInfoPreferenceC
+ 
+     @Override
+     public int getAvailabilityStatus() {
+-        if (UserManager.get(mContext).isManagedProfile()) {
+-            return DISABLED_FOR_USER;
+-        }
+-        return isPotentialAppSource() ? AVAILABLE : DISABLED_FOR_USER;
++        // Every app that asks may install APKs (REQUEST_INSTALL_PACKAGES defaults
++        // to allowed in AppOpsManager), so there is nothing to allow here.
++        return UNSUPPORTED_ON_DEVICE;
+     }
+ 
+     @Override

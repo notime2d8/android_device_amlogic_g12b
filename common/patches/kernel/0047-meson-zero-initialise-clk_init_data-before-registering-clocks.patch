@@ -1,0 +1,59 @@
+From 0c93c25051dc8a4b019e7e195a3a03f90ec4d599 Mon Sep 17 00:00:00 2001
+From: Max 3 Pro device tree <max3pro@localhost>
+Date: Mon, 9 Nov 2026 19:50:07 -0600
+Subject: [PATCH] meson: zero-initialise clk_init_data before registering
+ clocks
+
+Three drivers keep a struct clk_init_data on the stack and set only some members.
+This kernel does not clear the stack, so old data could be read as a clock parent.
+
+Same fix as Geert Uytterhoeven posted to linux-amlogic in August 2026.
+
+---
+ drivers/media/cec/platform/meson/ao-cec-g12a.c | 2 +-
+ drivers/mmc/host/meson-gx-mmc.c                | 2 +-
+ drivers/net/mdio/mdio-mux-meson-g12a.c         | 2 +-
+ 3 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/cec/platform/meson/ao-cec-g12a.c b/drivers/media/cec/platform/meson/ao-cec-g12a.c
+index 41f5b8669..487c72087 100644
+--- a/drivers/media/cec/platform/meson/ao-cec-g12a.c
++++ b/drivers/media/cec/platform/meson/ao-cec-g12a.c
+@@ -334,7 +334,7 @@ static int meson_ao_cec_g12a_setup_clk(struct meson_ao_cec_g12a_device *ao_cec)
+ {
+ 	struct meson_ao_cec_g12a_dualdiv_clk *dualdiv_clk;
+ 	struct device *dev = &ao_cec->pdev->dev;
+-	struct clk_init_data init;
++	struct clk_init_data init = {};
+ 	const char *parent_name;
+ 	struct clk *clk;
+ 	char *name;
+diff --git a/drivers/mmc/host/meson-gx-mmc.c b/drivers/mmc/host/meson-gx-mmc.c
+index 9fe88d849..ec150a369 100644
+--- a/drivers/mmc/host/meson-gx-mmc.c
++++ b/drivers/mmc/host/meson-gx-mmc.c
+@@ -553,7 +553,7 @@ static int meson_mmc_clk_set(struct meson_host *host, unsigned long rate,
+  */
+ static int meson_mmc_clk_init(struct meson_host *host)
+ {
+-	struct clk_init_data init;
++	struct clk_init_data init = {};
+ 	struct clk_mux *mux;
+ 	struct clk_divider *div;
+ 	char clk_name[32];
+diff --git a/drivers/net/mdio/mdio-mux-meson-g12a.c b/drivers/net/mdio/mdio-mux-meson-g12a.c
+index 08d6a6c93..e6c9ef364 100644
+--- a/drivers/net/mdio/mdio-mux-meson-g12a.c
++++ b/drivers/net/mdio/mdio-mux-meson-g12a.c
+@@ -223,7 +223,7 @@ static int g12a_ephy_glue_clk_register(struct device *dev)
+ {
+ 	struct g12a_mdio_mux *priv = dev_get_drvdata(dev);
+ 	const char *parent_names[PLL_MUX_NUM_PARENT];
+-	struct clk_init_data init;
++	struct clk_init_data init = {};
+ 	struct g12a_ephy_pll *pll;
+ 	struct clk_mux *mux;
+ 	struct clk *clk;
+-- 
+2.53.0
+

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Copyright (C) 2026 The LineageOS Project
+  SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- The HDMI desktop taskbar loses its bottom quarter off the visible edge
+         of the output. The persistent taskbar centres its content in this
+         frame, so growing it from the 56dp default by 2x12dp lifts the icons
+         ~12dp (about a quarter of the bar) clear of the clipped edge. -->
+    <dimen name="taskbar_frame_height">80dp</dimen>
+</resources>

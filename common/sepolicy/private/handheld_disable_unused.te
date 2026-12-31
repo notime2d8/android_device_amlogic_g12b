@@ -1,0 +1,26 @@
+# First-boot script that disables unused system apps
+# (configs/handheld/handheld_disable_unused.sh). Vendor policy can't label
+# /system files, so this lives in system_ext private policy. Permissive on
+# userdebug/eng to catch anything the rules below miss; a user build rejects
+# permissive domains, so it gets only the rules.
+# From device/rockchip/common/handheld/sepolicy/private.
+
+type handheld_disableunused, domain, coredomain;
+type handheld_disableunused_exec, system_file_type, exec_type, file_type;
+init_daemon_domain(handheld_disableunused)
+userdebug_or_eng(`permissive handheld_disableunused;')
+
+# Run the shell, getprop/setprop and log; keep the done-flag in
+# persist.sys.handheld_* (system_prop)
+allow handheld_disableunused shell_exec:file rx_file_perms;
+allow handheld_disableunused toolbox_exec:file rx_file_perms;
+allow handheld_disableunused system_file:file rx_file_perms;
+get_prop(handheld_disableunused, system_prop)
+set_prop(handheld_disableunused, system_prop)
+
+# cmd package disable --user 0 <pkg>
+binder_use(handheld_disableunused)
+binder_call(handheld_disableunused, system_server)
+# cmd passes a shell callback and result receiver back to the caller
+binder_call(system_server, handheld_disableunused)
+allow handheld_disableunused package_service:service_manager find;

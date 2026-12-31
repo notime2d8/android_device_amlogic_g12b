@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Items shown in the live status line (StatusOverlayService reads these keys). -->
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <SwitchPreferenceCompat
+        android:key="status_overlay_cpu"
+        android:title="@string/status_overlay_cpu_title"
+        android:defaultValue="true" />
+
+    <SwitchPreferenceCompat
+        android:key="status_overlay_gpu"
+        android:title="@string/status_overlay_gpu_title"
+        android:defaultValue="true" />
+
+    <SwitchPreferenceCompat
+        android:key="status_overlay_ram"
+        android:title="@string/status_overlay_ram_title"
+        android:summary="@string/status_overlay_ram_summary"
+        android:defaultValue="true" />
+
+    <SwitchPreferenceCompat
+        android:key="status_overlay_temp"
+        android:title="@string/status_overlay_temp_title"
+        android:defaultValue="true" />
+
+    <SwitchPreferenceCompat
+        android:key="status_overlay_fahrenheit"
+        android:dependency="status_overlay_temp"
+        android:title="@string/status_overlay_fahrenheit_title"
+        android:summaryOff="@string/status_overlay_celsius_summary"
+        android:summaryOn="@string/status_overlay_fahrenheit_summary"
+        android:defaultValue="false" />
+</PreferenceScreen>

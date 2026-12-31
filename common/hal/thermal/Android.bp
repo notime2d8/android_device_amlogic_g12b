@@ -1,0 +1,29 @@
+// Thermal HAL for the Amlogic G12B handhelds: reports the kernel's
+// cpu-thermal / ddr-thermal zones, the RK818 battery NTC and the cooling
+// devices to Android (thermal status, headroom, clean overheat shutdown).
+// The kernel does the throttling; see Thermal.cpp.
+package {
+    default_applicable_licenses: ["device_amlogic_common_license"],
+}
+
+cc_binary {
+    name: "android.hardware.thermal-service.g12b",
+    relative_install_path: "hw",
+    init_rc: ["thermal-g12b.rc"],
+    vintf_fragments: ["thermal-g12b.xml"],
+    vendor: true,
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+    shared_libs: [
+        "libbase",
+        "libbinder_ndk",
+        "liblog",
+        "android.hardware.thermal-V3-ndk",
+    ],
+    srcs: [
+        "main.cpp",
+        "Thermal.cpp",
+    ],
+}

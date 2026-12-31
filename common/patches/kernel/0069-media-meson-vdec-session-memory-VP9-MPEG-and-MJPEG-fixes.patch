@@ -1,0 +1,541 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] media: meson: vdec: session, memory, VP9, MPEG and MJPEG fixes
+
+Sessions:
+- Remember a STOP sent before enough CAPTURE buffers are queued, and drain once capture
+  starts.
+- Tear down a session whose CAPTURE is stopped first, as Android does. It was never freed, and
+  the decoder ran out of memory after one or two.
+- Power the idle VDEC_1 domain off and on for each session. Otherwise the stream byte counter
+  continued from the previous one and pictures got wrong timestamps or none.
+
+Memory:
+- Use the private pool from the device tree's memory-region, if there is one.
+- Start from 1280x720 when the client gives no picture size. Clamping its -1 gave the largest
+  size, and VP9 then asked for 117 MB.
+
+Formats:
+- VP9: place chroma where Codec2 expects it in a single-plane NV12 buffer.
+- MPEG-1/2: raise SOURCE_CHANGE when OUTPUT starts, because the firmware never reports the
+  size. Don't queue timestamps for header-only buffers.
+- MJPEG: wait for the picture in flight at end of stream.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/drivers/staging/media/meson/vdec/codec_mjpeg.c b/drivers/staging/media/meson/vdec/codec_mjpeg.c
+index aa05b6efa..58ec01d17 100644
+--- a/drivers/staging/media/meson/vdec/codec_mjpeg.c
++++ b/drivers/staging/media/meson/vdec/codec_mjpeg.c
+@@ -490,6 +490,8 @@ static void codec_mjpeg_drain(struct amvdec_session *sess)
+ 	 *
+ 	 * Combined with the AV_SCRATCH_L RP workaround buffer (set in start()),
+ 	 * this ensures reliable last-frame delivery on all platforms.
++	 * The padding can unblock a decode still in flight. Leave it
++	 * accounted for so drain_work waits before marking CAPTURE LAST.
+ 	 */
+ 	if (atomic_read(&sess->esparser_queued_bufs) > 0) {
+ 		u8 *padding;
+@@ -500,19 +502,6 @@ static void codec_mjpeg_drain(struct amvdec_session *sess)
+ 			kfree(padding);
+ 		}
+ 	}
+-
+-	/*
+-	 * Force-zero safety net.  MJPEG is a single-frame codec: no DPB, no
+-	 * reorder buffer, one independent JPEG frame per decode trigger.  The
+-	 * pending frame (if any) was already delivered above, so nothing is in
+-	 * flight that could still be lost.  If an ISR was missed (the firmware
+-	 * decoded a frame but the MBOX1 IRQ was masked/dropped during drain),
+-	 * esparser_queued_bufs can stay stuck > 0 and vdec_drain_work() then
+-	 * stalls for the full 5s post-drain timeout before giving up.  Closing
+-	 * the counter here cannot lose frames for a single-frame codec and
+-	 * removes that 5s stall.
+-	 */
+-	atomic_set(&sess->esparser_queued_bufs, 0);
+ }
+ 
+ struct amvdec_codec_ops codec_mjpeg_ops = {
+diff --git a/drivers/staging/media/meson/vdec/codec_vp9.c b/drivers/staging/media/meson/vdec/codec_vp9.c
+index 10a3a8260..9a4117a8d 100644
+--- a/drivers/staging/media/meson/vdec/codec_vp9.c
++++ b/drivers/staging/media/meson/vdec/codec_vp9.c
+@@ -1711,31 +1711,17 @@ static void codec_vp9_set_sao(struct amvdec_session *sess,
+ 	if (codec_hevc_is_nv12(sess->pixfmt_cap)) {
+ 		buf_y_paddr =
+ 		       vb2_dma_contig_plane_dma_addr(vb, 0);
+-		if (vb->num_planes > 1)
+-			buf_u_v_paddr =
+-			       vb2_dma_contig_plane_dma_addr(vb, 1);
+-		else
+-			buf_u_v_paddr =
+-			       buf_y_paddr + amvdec_get_output_size(sess);
++		buf_u_v_paddr = vb->num_planes > 1 ?
++			vb2_dma_contig_plane_dma_addr(vb, 1) : buf_y_paddr;
+ 		/*
+-		 * Single-buffer NV12M import (Android CCodec / v4l2_codec2):
+-		 * both MPLANE planes are the same gralloc dmabuf with
+-		 * data_offset=0, so plane 1 resolves to the Y address and the
+-		 * SAO double-write puts chroma over the top rows of luma
+-		 * (measured on GXL: luma rows 0..h/2-1 byte-identical to the
+-		 * software decoder's chroma plane, ~9.5 dB).  Place chroma
+-		 * where the client's allocator put it: right after the CODED
+-		 * luma plane it was told about in G_FMT, bytesperline x
+-		 * coded height = ALIGN(w, 64) x ALIGN(h, 32), with no further
+-		 * rounding.  Measured at 1280x720 (coded 1280x736): chroma at
+-		 * w64 x h came out 16 chroma rows early, and at
+-		 * amvdec_get_output_size() -- which also rounds to 64 KiB, so
+-		 * 983040 instead of 942080 -- 32 rows late.
++		 * Packed NV12 and aliased NV12M place chroma at the coded
++		 * stride times coded height. The 64 KiB rounding in
++		 * amvdec_get_output_size() reserves storage at the end and
++		 * must not move chroma within the client buffer.
+ 		 */
+-		if (vb->num_planes > 1 && buf_u_v_paddr == buf_y_paddr)
+-			buf_u_v_paddr = buf_y_paddr +
+-				(u64)ALIGN(sess->width, 64) *
+-				ALIGN(sess->height, 32);
++		if (buf_u_v_paddr == buf_y_paddr)
++			buf_u_v_paddr += (u64)ALIGN(sess->width, 64) *
++					 ALIGN(sess->height, 32);
+ 		amvdec_write_dos(core, HEVC_SAO_Y_START_ADDR, buf_y_paddr);
+ 		amvdec_write_dos(core, HEVC_SAO_C_START_ADDR, buf_u_v_paddr);
+ 		amvdec_write_dos(core, HEVC_SAO_Y_WPTR, buf_y_paddr);
+diff --git a/drivers/staging/media/meson/vdec/esparser.c b/drivers/staging/media/meson/vdec/esparser.c
+index c6b081ece..f58edc7a7 100644
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -428,6 +428,40 @@ static bool esparser_h264_is_config_only(const u8 *data, u32 size)
+ 	return found;
+ }
+ 
++/*
++ * MPEG-1/2 headers without a picture (sequence header and extensions, GOP
++ * header, user data) do not produce a capture frame.  Android sends the
++ * sequence header on its own as codec-specific data.
++ */
++static bool esparser_mpeg12_is_config_only(const u8 *data, u32 size)
++{
++	bool found = false;
++	u32 i;
++
++	if (!data)
++		return false;
++
++	for (i = 0; i + 3 < size; i++) {
++		if (data[i] || data[i + 1] || data[i + 2] != 1)
++			continue;
++
++		switch (data[i + 3]) {
++		case 0xb2: /* user data */
++		case 0xb3: /* sequence header */
++		case 0xb5: /* extension */
++		case 0xb7: /* sequence end */
++		case 0xb8: /* group of pictures */
++			found = true;
++			break;
++		default:
++			/* Picture, slice, or anything unrecognized. */
++			return false;
++		}
++	}
++
++	return found;
++}
++
+ int
+ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ {
+@@ -533,6 +567,15 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 	    esparser_h264_is_config_only(vb2_plane_vaddr(vb, 0), payload_size))
+ 		skip_ts = true;
+ 
++	/*
++	 * No picture claims the timestamp of a header-only buffer, so a later
++	 * picture could take it, and the drain would wait for it.
++	 */
++	if ((sess->fmt_out->pixfmt == V4L2_PIX_FMT_MPEG1 ||
++	     sess->fmt_out->pixfmt == V4L2_PIX_FMT_MPEG2) &&
++	    esparser_mpeg12_is_config_only(vb2_plane_vaddr(vb, 0), payload_size))
++		skip_ts = true;
++
+ 	if (!skip_ts) {
+ 		ret = amvdec_add_ts(sess, vb->timestamp, vbuf->timecode, offset,
+ 				    vbuf->flags);
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index 9191ce037..5f1d8c24e 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -15,6 +15,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/irqdomain.h>
+ #include <linux/of_irq.h>
++#include <linux/of_reserved_mem.h>
+ #include <linux/kthread.h>
+ #include <linux/thermal.h>
+ #include <linux/mm.h>
+@@ -1573,6 +1574,73 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
+ 		schedule_work(&sess->esparser_queue_work);
+ }
+ 
++/* Caller holds the queue/session lock, including from start_streaming(). */
++static void vdec_schedule_drain_locked(struct amvdec_session *sess)
++{
++	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
++
++	lockdep_assert_held(&sess->lock);
++	sess->drain_pending = false;
++
++	/*
++	 * For codecs that use eos_sequence (e.g. H.264), push the EOS
++	 * bitstream token into the esparser now so the firmware starts
++	 * flushing.  For codecs with an active drain() callback (e.g.
++	 * MPEG1/2), drain_work sends EOS itself -- do NOT send it here.
++	 *
++	 * NEVER call vdec_wait_inactive() or codec_ops->drain() here.
++	 * Blocking in this ioctl prevents userspace from running its
++	 * DQBUF/QBUF loop, which starves the firmware of canvas buffers.
++	 * A stalled firmware never delivers its last frame, causing
++	 * permanent 1-frame EOS loss (89/90 frames).  All drain work
++	 * happens asynchronously in drain_work below.
++	 */
++	/*
++	 * VP9 on GXL: the EOS sentinel (0x55555555 AMLV) races with
++	 * decode -- the firmware's AMLV search between frames finds the
++	 * sentinel mid-stream, causing spurious VP9_EOS (0xf2) and frame
++	 * loss.  GXL VP9 relies on the flush_output sentinel injection
++	 * instead, which runs after all frames are decoded.  G12A+ is
++	 * fast enough that the sentinel is consumed after all real frames.
++	 *
++	 * All other codecs (H.264, MPEG1/2, etc.) need eos_sequence
++	 * injected unconditionally -- their sequences are codec-specific
++	 * EOS markers, not the VP9 AMLV sentinel, and the firmware drain
++	 * depends on them on every platform.
++	 */
++	if (codec_ops->eos_sequence) {
++		bool vp9_gxl_skip =
++			sess->fmt_out->pixfmt == V4L2_PIX_FMT_VP9 &&
++			sess->core->platform->revision < VDEC_REVISION_G12A;
++
++		if (!vp9_gxl_skip) {
++			u32 len;
++			const u8 *data = codec_ops->eos_sequence(&len);
++
++			/*
++			 * The EOS sequence must enter the VIFIFO after every
++			 * access unit queued before STOP: one fed behind it is
++			 * never decoded (the firmware parks at EOS with the
++			 * frame still in the FIFO).  Under sess->lock -- what
++			 * esparser_queue_all_src() holds across its feed --
++			 * send it now if no src buffer is waiting, else leave
++			 * it to the feed, which sends it right after the last
++			 * one (KI-172).  Lock order core->lock (ioctl) ->
++			 * sess->lock, as STREAMOFF already takes them.
++			 */
++			if (v4l2_m2m_num_src_bufs_ready(sess->m2m_ctx)) {
++				sess->eos_pending = true;
++				schedule_work(&sess->esparser_queue_work);
++			} else {
++				esparser_queue_eos(sess->core, data, len);
++			}
++			sess->last_irq_jiffies = get_jiffies_64();
++		}
++	}
++
++	schedule_work(&sess->drain_work);
++}
++
+ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	struct amvdec_session *sess = vb2_get_drv_priv(q);
+@@ -1684,6 +1752,8 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 					kthread_run(vdec_recycle_thread,
+ 						    sess, "vdec_recycle");
+ 		}
++		if (sess->drain_pending)
++			vdec_schedule_drain_locked(sess);
+ 		return 0;
+ 	}
+ 
+@@ -1709,14 +1779,20 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 
+ 		sess->status = STATUS_RUNNING;
+ 		schedule_work(&sess->esparser_queue_work);
++		if (sess->drain_pending)
++			vdec_schedule_drain_locked(sess);
+ 		return 0;
+ 	}
+ 
+ 	if (sess->status == STATUS_RUNNING ||
+ 	    sess->status == STATUS_NEEDS_RESUME ||
+ 	    sess->status == STATUS_INIT ||
+-	    sess->status == STATUS_NEEDS_START)
++	    sess->status == STATUS_NEEDS_START) {
++		if (sess->drain_pending &&
++		    q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
++			vdec_schedule_drain_locked(sess);
+ 		return 0;
++	}
+ 
+ 	/*
+ 	 * For stateless, VIFIFO is allocated in device_run along with
+@@ -1737,6 +1813,7 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 
+ 	sess->should_stop = 0;
+ 	sess->eos_pending = false;
++	sess->drain_pending = false;
+ 	sess->aborted = 0;
+ 	sess->firmware_halted = 0;
+ 	sess->keyframe_found = 0;
+@@ -1938,8 +2015,19 @@ static void vdec_stop_streaming(struct vb2_queue *q)
+ 	 * output-side flag.  drain_work will complete naturally and send
+ 	 * the LAST sentinel.  The decoder is torn down in the subsequent
+ 	 * STREAMOFF(CAPTURE) call.
++	 *
++	 * Only while CAPTURE is still streaming: if it was stopped first
++	 * (Android's v4l2_codec2 order, and v4l2_m2m_ctx_release() on close
++	 * releases the capture queue first too), that STREAMOFF(CAPTURE)
++	 * already happened and took the DRC capture-only path, so nothing
++	 * would ever tear the session down.  vdec_close() frees no codec
++	 * state either: the VIFIFO, workspace, MMU headers, internal NV12
++	 * pool and canvases stayed allocated in the dedicated decoder pool
++	 * until the next session got -ENOMEM.  Continue to the full
++	 * teardown below instead.
+ 	 */
+-	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && sess->should_stop && !sess->aborted) {
++	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && sess->should_stop &&
++	    !sess->aborted && sess->streamon_cap) {
+ 		while ((buf = v4l2_m2m_src_buf_remove(sess->m2m_ctx)))
+ 			v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
+ 		sess->streamon_out = 0;
+@@ -2331,6 +2419,18 @@ vdec_try_fmt_common(struct amvdec_session *sess, u32 size,
+ 		return NULL;
+ 	}
+ 
++	/*
++	 * A client that doesn't know the size sends 0 or -1. Clamping that
++	 * gave the largest size, and VP9 then asked for 117 MB at once. Start
++	 * from the session default; the codecs grow their work memory when
++	 * needed.
++	 */
++	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
++	    ((s32)pixmp->width <= 0 || (s32)pixmp->height <= 0)) {
++		pixmp->width = 1280;
++		pixmp->height = 720;
++	}
++
+ 	{
+ 		u32 max_w = fmt_out->max_width;
+ 		u32 max_h = fmt_out->max_height;
+@@ -2750,7 +2850,6 @@ static int
+ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ {
+ 	struct amvdec_session *sess = file_to_amvdec_session(file);
+-	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
+ 	struct device *dev = sess->core->dev;
+ 	int ret;
+ 
+@@ -2765,6 +2864,7 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ 		v4l2_m2m_clear_state(sess->m2m_ctx);
+ 		sess->should_stop = 0;
+ 		sess->eos_pending = false;
++		sess->drain_pending = false;
+ 		sess->aborted = 0;
+ 
+ 		/*
+@@ -2821,70 +2921,16 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ 	dev_dbg(dev, "Received V4L2_DEC_CMD_STOP\n");
+ 
+ 	vdec_dbg_log_event(sess->core, VDEC_EVT_DEC_CMD_STOP, 0, 0);
++	mutex_lock(&sess->lock);
+ 	sess->should_stop = 1;
+-
+-	if (!(sess->streamon_out & sess->streamon_cap))
+-		return 0;
+-
+-	/*
+-	 * For codecs that use eos_sequence (e.g. H.264), push the EOS
+-	 * bitstream token into the esparser now so the firmware starts
+-	 * flushing.  For codecs with an active drain() callback (e.g.
+-	 * MPEG1/2), drain_work sends EOS itself -- do NOT send it here.
+-	 *
+-	 * NEVER call vdec_wait_inactive() or codec_ops->drain() here.
+-	 * Blocking in this ioctl prevents userspace from running its
+-	 * DQBUF/QBUF loop, which starves the firmware of canvas buffers.
+-	 * A stalled firmware never delivers its last frame, causing
+-	 * permanent 1-frame EOS loss (89/90 frames).  All drain work
+-	 * happens asynchronously in drain_work below.
+-	 */
+-	/*
+-	 * VP9 on GXL: the EOS sentinel (0x55555555 AMLV) races with
+-	 * decode -- the firmware's AMLV search between frames finds the
+-	 * sentinel mid-stream, causing spurious VP9_EOS (0xf2) and frame
+-	 * loss.  GXL VP9 relies on the flush_output sentinel injection
+-	 * instead, which runs after all frames are decoded.  G12A+ is
+-	 * fast enough that the sentinel is consumed after all real frames.
+-	 *
+-	 * All other codecs (H.264, MPEG1/2, etc.) need eos_sequence
+-	 * injected unconditionally -- their sequences are codec-specific
+-	 * EOS markers, not the VP9 AMLV sentinel, and the firmware drain
+-	 * depends on them on every platform.
+-	 */
+-	if (codec_ops->eos_sequence) {
+-		bool vp9_gxl_skip =
+-			sess->fmt_out->pixfmt == V4L2_PIX_FMT_VP9 &&
+-			sess->core->platform->revision < VDEC_REVISION_G12A;
+-
+-		if (!vp9_gxl_skip) {
+-			u32 len;
+-			const u8 *data = codec_ops->eos_sequence(&len);
+-
+-			/*
+-			 * The EOS sequence must enter the VIFIFO after every
+-			 * access unit queued before STOP: one fed behind it is
+-			 * never decoded (the firmware parks at EOS with the
+-			 * frame still in the FIFO).  Under sess->lock -- what
+-			 * esparser_queue_all_src() holds across its feed --
+-			 * send it now if no src buffer is waiting, else leave
+-			 * it to the feed, which sends it right after the last
+-			 * one (KI-172).  Lock order core->lock (ioctl) ->
+-			 * sess->lock, as STREAMOFF already takes them.
+-			 */
+-			mutex_lock(&sess->lock);
+-			if (v4l2_m2m_num_src_bufs_ready(sess->m2m_ctx)) {
+-				sess->eos_pending = true;
+-				schedule_work(&sess->esparser_queue_work);
+-			} else {
+-				esparser_queue_eos(sess->core, data, len);
+-			}
+-			mutex_unlock(&sess->lock);
+-			sess->last_irq_jiffies = get_jiffies_64();
+-		}
++	if (sess->streamon_out) {
++		if (sess->streamon_cap)
++			vdec_schedule_drain_locked(sess);
++		else
++			/* VB2 may defer CAPTURE start until enough buffers arrive. */
++			sess->drain_pending = true;
+ 	}
+-
+-	schedule_work(&sess->drain_work);
++	mutex_unlock(&sess->lock);
+ 
+ 	return 0;
+ }
+@@ -3686,6 +3732,11 @@ static const struct thermal_cooling_device_ops vdec_cooling_ops = {
+ 	.set_cur_state = vdec_cooling_set_cur_state,
+ };
+ 
++static void vdec_release_reserved_mem(void *data)
++{
++	of_reserved_mem_device_release(data);
++}
++
+ static int vdec_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -3716,6 +3767,22 @@ static int vdec_probe(struct platform_device *pdev)
+ 	platform_set_drvdata(pdev, core);
+ 	vdec_core_instance = core;
+ 
++	/*
++	 * Use the decoder's own CMA pool if the DT gives one (memory-region):
++	 * the shared pool is too fragmented for HEVC and VP9. The driver has
++	 * to attach a shared-dma-pool itself. -ENODEV means there is none.
++	 */
++	ret = of_reserved_mem_device_init(dev);
++	if (!ret) {
++		ret = devm_add_action_or_reset(dev, vdec_release_reserved_mem,
++					       dev);
++		if (ret)
++			return ret;
++		dev_info(dev, "using the dedicated reserved memory pool\n");
++	} else if (ret != -ENODEV) {
++		dev_warn(dev, "reserved memory pool not used (%d)\n", ret);
++	}
++
+ 	core->dos_base = devm_platform_ioremap_resource_byname(pdev, "dos");
+ 	if (IS_ERR(core->dos_base))
+ 		return PTR_ERR(core->dos_base);
+diff --git a/drivers/staging/media/meson/vdec/vdec.h b/drivers/staging/media/meson/vdec/vdec.h
+index ab9bf1cfb..ad288b010 100644
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -580,6 +580,8 @@ struct amvdec_session {
+ 	unsigned int should_stop;
+ 	/* DEC_CMD_STOP's EOS sequence waits for the queued src (KI-172) */
+ 	bool eos_pending;
++	/* STOP accepted before VB2 called CAPTURE start_streaming. */
++	bool drain_pending;
+ 	unsigned int firmware_halted;
+ 	unsigned int aborted;
+ 	/* Per-session arm-on-available counts: CAPTURE QBUFs made by the
+diff --git a/drivers/staging/media/meson/vdec/vdec_1.c b/drivers/staging/media/meson/vdec/vdec_1.c
+index a9a0f515b..f9fc20715 100644
+--- a/drivers/staging/media/meson/vdec/vdec_1.c
++++ b/drivers/staging/media/meson/vdec/vdec_1.c
+@@ -895,6 +895,17 @@ int vdec_1_power_get(struct amvdec_core *core, bool hcodec_pin)
+ 		mutex_unlock(&core->hw_lock);
+ 		return -ENODEV;
+ 	}
++	/*
++	 * Power-cycle a domain that an earlier session left on. vdec_1_start()
++	 * resets only MDEC and VLD, so the firmware's byte counter would
++	 * continue from that session and pictures would get wrong timestamps
++	 * or none.
++	 */
++	if (core->vdec1_powered && core->vdec1_power_users == 0 && !hcodec_pin) {
++		vdec_1_poweroff(core);
++		core->vdec1_powered = false;
++		core->vdec1_enc_owned = false;
++	}
+ 	if (!core->vdec1_powered) {
+ 		int ret = vdec_1_poweron(core);
+ 
+diff --git a/drivers/staging/media/meson/vdec/vdec_platform.c b/drivers/staging/media/meson/vdec/vdec_platform.c
+index 0ce947f7f..df3b5263e 100644
+--- a/drivers/staging/media/meson/vdec/vdec_platform.c
++++ b/drivers/staging/media/meson/vdec/vdec_platform.c
+@@ -598,6 +598,12 @@ static struct amvdec_format vdec_formats_g12a[] = {
+ 		.fw_versions = mpeg12_fw_versions,
+ 		.fw_versions_count = MPEG12_FW_VERSIONS_COUNT,
+ 		.flags = V4L2_FMT_FLAG_COMPRESSED,
++		/*
++		 * As on G12B (the Max 3 Pro's S922X node is "amlogic,g12a-vdec",
++		 * so this is the table it uses): the firmware never reports a
++		 * size, raise SOURCE_CHANGE when the OUTPUT queue starts.
++		 */
++		.early_src_change = true,
+ 	}, {
+ 		.pixfmt = V4L2_PIX_FMT_MPEG2,
+ 		.min_buffers = 8,
+@@ -611,6 +617,7 @@ static struct amvdec_format vdec_formats_g12a[] = {
+ 		.fw_versions = mpeg12_fw_versions,
+ 		.fw_versions_count = MPEG12_FW_VERSIONS_COUNT,
+ 		.flags = V4L2_FMT_FLAG_COMPRESSED,
++		.early_src_change = true,
+ 	}, {
+ 		.pixfmt = V4L2_PIX_FMT_AVS,
+ 		.min_buffers = 8,
+@@ -835,6 +842,12 @@ static struct amvdec_format vdec_formats_g12b[] = {
+ 		.fw_versions = mpeg12_fw_versions,
+ 		.fw_versions_count = MPEG12_FW_VERSIONS_COUNT,
+ 		.flags = V4L2_FMT_FLAG_COMPRESSED,
++		/*
++		 * The firmware never reports the picture size, so raise
++		 * SOURCE_CHANGE at OUTPUT STREAMON, as MPEG-4 does. Android's
++		 * v4l2_codec2 waits for it before it sizes CAPTURE.
++		 */
++		.early_src_change = true,
+ 	}, {
+ 		.pixfmt = V4L2_PIX_FMT_MPEG2,
+ 		.min_buffers = 8,
+@@ -848,6 +861,7 @@ static struct amvdec_format vdec_formats_g12b[] = {
+ 		.fw_versions = mpeg12_fw_versions,
+ 		.fw_versions_count = MPEG12_FW_VERSIONS_COUNT,
+ 		.flags = V4L2_FMT_FLAG_COMPRESSED,
++		.early_src_change = true,
+ 	}, {
+ 		.pixfmt = V4L2_PIX_FMT_AVS,
+ 		.min_buffers = 8,

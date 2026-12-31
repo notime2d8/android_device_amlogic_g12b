@@ -1,0 +1,53 @@
+From d2e32d92c42ad774c16944cb9c153c4452c767a8 Mon Sep 17 00:00:00 2001
+From: Max 3 Pro device tree <max3pro@localhost>
+Date: Sat, 7 Nov 2026 20:01:24 +0000
+Subject: [PATCH 48/49] drm/panel: st7701: reset GPIO may sleep
+
+prepare/unprepare sleep anyway (msleep around the reset), and on the RGB10
+Max 3 Pro the reset line is on a GPIO controller that can sleep, so
+gpiod_set_value() warned on every panel power cycle:
+
+  WARNING: drivers/gpio/gpiolib.c:3881 gpiod_set_value
+  st7701_prepare / st7701_unprepare
+
+Use gpiod_set_value_cansleep().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/gpu/drm/panel/panel-sitronix-st7701.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-sitronix-st7701.c b/drivers/gpu/drm/panel/panel-sitronix-st7701.c
+index 532c38b9e..e003c2755 100644
+--- a/drivers/gpu/drm/panel/panel-sitronix-st7701.c
++++ b/drivers/gpu/drm/panel/panel-sitronix-st7701.c
+@@ -607,7 +607,7 @@ static int st7701_prepare(struct drm_panel *panel)
+ 	struct st7701 *st7701 = panel_to_st7701(panel);
+ 	int ret;
+ 
+-	gpiod_set_value(st7701->reset, 0);
++	gpiod_set_value_cansleep(st7701->reset, 0);
+ 
+ 	ret = regulator_bulk_enable(ARRAY_SIZE(st7701->supplies),
+ 				    st7701->supplies);
+@@ -615,7 +615,7 @@ static int st7701_prepare(struct drm_panel *panel)
+ 		return ret;
+ 	msleep(120);
+ 
+-	gpiod_set_value(st7701->reset, 1);
++	gpiod_set_value_cansleep(st7701->reset, 1);
+ 	msleep(150);
+ 
+ 	st7701_init_sequence(st7701);
+@@ -655,7 +655,7 @@ static int st7701_unprepare(struct drm_panel *panel)
+ 
+ 	msleep(st7701->sleep_delay);
+ 
+-	gpiod_set_value(st7701->reset, 0);
++	gpiod_set_value_cansleep(st7701->reset, 0);
+ 
+ 	/**
+ 	 * During the Resetting period, the display will be blanked
+-- 
+2.43.0
+

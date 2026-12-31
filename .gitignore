@@ -1,0 +1,16 @@
+# Arm's Mali archives: a repository of their own (android_vendor_arm_mali_g12b)
+/common/gpu/mali-backup/
+
+# Third-party apps: add your own (common/preinstall/README.md)
+/common/preinstall/*/*.apk
+# Written by gen_preinstall.py on every build
+/common/preinstall/Android.bp
+/common/preinstall/preinstall.mk
+
+*.orig
+*.rej
+__pycache__/
+
+# Private notes
+/common/CHECKLIST.md
+/common/FORUM_POST.bbcode

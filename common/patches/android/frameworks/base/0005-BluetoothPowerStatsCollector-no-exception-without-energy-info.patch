@@ -1,0 +1,33 @@
+# Project: frameworks/base
+# Group: fix
+# Label: USB Bluetooth dongles report no energy info; log instead of throwing (losrock)
+# Source: losrock patches (Miyoo Flip), trimmed to the parts that fit the Max 3 Pro (rebased onto los17)
+# Files:
+#   services/core/java/com/android/server/power/stats/BluetoothPowerStatsCollector.java
+#
+diff --git a/services/core/java/com/android/server/power/stats/BluetoothPowerStatsCollector.java b/services/core/java/com/android/server/power/stats/BluetoothPowerStatsCollector.java
+index 64c831c..d339e64 100644
+--- a/services/core/java/com/android/server/power/stats/BluetoothPowerStatsCollector.java
++++ b/services/core/java/com/android/server/power/stats/BluetoothPowerStatsCollector.java
+@@ -185,8 +185,10 @@ public class BluetoothPowerStatsCollector extends PowerStatsCollector {
+                             Slog.i(TAG, "BluetoothActivityEnergyInfo not supported.");
+                             immediateFuture.complete(null);
+                         } else {
+-                            immediateFuture.completeExceptionally(
+-                                    new RuntimeException("error: " + error));
++                            // losrock: USB dongles may report other errors; skip quietly
++                            Slog.w(TAG, "BluetoothActivityEnergyInfo request failed with error code: "
++                                    + error);
++                            immediateFuture.complete(null);
+                         }
+                     }
+                 });
+@@ -200,7 +202,7 @@ public class BluetoothPowerStatsCollector extends PowerStatsCollector {
+             activityInfo = immediateFuture.get(BLUETOOTH_ACTIVITY_REQUEST_TIMEOUT,
+                     TimeUnit.MILLISECONDS);
+         } catch (Exception e) {
+-            Slog.e(TAG, "Cannot acquire BluetoothActivityEnergyInfo", e);
++            Slog.w(TAG, "BluetoothActivityEnergyInfo unavailable, skipping stats collection", e);
+             activityInfo = null;
+         }
+ 

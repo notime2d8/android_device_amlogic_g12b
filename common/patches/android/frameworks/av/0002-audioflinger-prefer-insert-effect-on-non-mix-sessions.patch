@@ -1,0 +1,25 @@
+# Project: frameworks/av
+# Group: default
+# createEffect by type on a track/player session prefers the insert
+# implementation. With the AIDL effects factory the auxiliary preset reverb
+# sorts first and was picked, so AudioFx's PresetReverb failed with -38.
+
+--- a/services/audioflinger/AudioFlinger.cpp
++++ b/services/audioflinger/AudioFlinger.cpp
+@@ -4323,9 +4323,14 @@ status_t AudioFlinger::createEffect(const media::CreateEffectRequest& request,
+     {
+         // Get the full effect descriptor from the uuid/type.
+         // If the session is the output mix, prefer an auxiliary effect,
+-        // otherwise no preference.
++        // otherwise prefer an insert effect: auxiliary effects are refused
++        // below on any other session. The AIDL effects factory lists
++        // implementations in UUID order, so the auxiliary preset reverb
++        // (f29a1400-...) comes before the insert one (172cdf00-...) and
++        // "no preference" picked it. Pre/post-processing effects have
++        // a single implementation per type and still match by type.
+         uint32_t preferredType = (sessionId == AUDIO_SESSION_OUTPUT_MIX ?
+-                                  EFFECT_FLAG_TYPE_AUXILIARY : EFFECT_FLAG_TYPE_MASK);
++                                  EFFECT_FLAG_TYPE_AUXILIARY : EFFECT_FLAG_TYPE_INSERT);
+         lStatus = getEffectDescriptor(&descIn.uuid, &descIn.type, preferredType, &descOut);
+         if (lStatus < 0) {
+             ALOGW("createEffect() error %d from getEffectDescriptor", lStatus);

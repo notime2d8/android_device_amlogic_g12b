@@ -1,0 +1,29 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] mmc: meson-gx: poll DAT0 only for card busy
+
+A card signals busy on DAT0 alone, but the driver waited for DAT0-3 to be low, so it
+never saw the eMMC as busy. A long erase on first boot then looked finished at once,
+and the next commands failed. Check DAT0 only, as sdhci does.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+---
+diff --git a/drivers/mmc/host/meson-gx-mmc.c b/drivers/mmc/host/meson-gx-mmc.c
+index d3b65beae..271be4e12 100644
+--- a/drivers/mmc/host/meson-gx-mmc.c
++++ b/drivers/mmc/host/meson-gx-mmc.c
+@@ -1803,8 +1803,13 @@ static int meson_mmc_card_busy(struct mmc_host *mmc)
+ 
+ 	regval = readl(host->regs + SD_EMMC_STATUS);
+ 
+-	/* We are only interrested in lines 0 to 3, so mask the other ones */
+-	return !(FIELD_GET(STATUS_DATI, regval) & 0xf);
++	/*
++	 * A card signals busy by holding DAT0 low; DAT1-7 stay pulled up. The
++	 * core polls this during erase and R1b waits, so checking that all of
++	 * DAT0-3 are low reported "not busy" while the card was still working.
++	 * Look at DAT0 only, as sdhci does.
++	 */
++	return !(FIELD_GET(STATUS_DATI, regval) & BIT(0));
+ }
+ 
+ static int meson_mmc_voltage_switch(struct mmc_host *mmc, struct mmc_ios *ios)

@@ -1,0 +1,17 @@
+# Project: external/v4l2_codec2
+# Group: default
+# Wait for V4L2 to return an input slot before querying the next DMA-buf.
+
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -485,6 +485,9 @@
+             return;
+         }
+ 
++        // Wait for DQBUF before looking up the DMA-buf if every input slot is busy.
++        if (mInputQueue->freeBuffersCount() == 0) return;
++
+         auto dma_buf_id = getDmabufId(mDecodeRequests.front().buffer->dmabuf.handle()->data[0]);
+         if (!dma_buf_id) {
+             ALOGE("Failed to get dmabuf id");

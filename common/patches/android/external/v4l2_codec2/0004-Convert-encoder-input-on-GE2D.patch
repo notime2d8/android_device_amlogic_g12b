@@ -1,0 +1,2908 @@
+# Project: external/v4l2_codec2
+# Group: default
+# Convert RGBA and NV21 encoder input to NV12 on the GE2D when
+# ro.vendor.v4l2_codec2.ge2d_convert is true. Screen recording needs it: the CPU
+# can't read those buffers. Other input falls back to libyuv.
+# Adds libmeson_ge2d and two device tests, meson_ge2d_test and meson_wb_test.
+# Needs kernel patches 0074 and 0076.
+
+diff --git a/common/Android.bp b/common/Android.bp
+index 6b571c9..21395fa 100644
+--- a/common/Android.bp
++++ b/common/Android.bp
+@@ -42,7 +42,8 @@ cc_library {
+     ],
+ 
+     static_libs: [
+-        "libyuv_static"
++        "libmeson_ge2d",
++        "libyuv_static",
+     ],
+ 
+     cflags: [
+diff --git a/common/FormatConverter.cpp b/common/FormatConverter.cpp
+index 8a9787b..b1f2626 100644
+--- a/common/FormatConverter.cpp
++++ b/common/FormatConverter.cpp
+@@ -10,16 +10,23 @@
+ 
+ #include <inttypes.h>
+ 
++#include <algorithm>
+ #include <memory>
+ #include <string>
+ 
+ #include <C2AllocatorGralloc.h>
+ #include <C2PlatformSupport.h>
+ #include <android/hardware/graphics/common/1.0/types.h>
++#include <cutils/native_handle.h>
++#include <cutils/properties.h>
+ #include <inttypes.h>
+ #include <libyuv.h>
++#include <linux/videodev2.h>
++#include <meson_ge2d/Ge2d.h>
+ #include <ui/GraphicBuffer.h>
++#include <ui/GraphicBufferMapper.h>
+ #include <utils/Log.h>
++#include <utils/Timers.h>
+ #include <utils/Trace.h>
+ 
+ #include <v4l2_codec2/common/VideoTypes.h>  // for HalPixelFormat
+@@ -52,8 +59,70 @@ void copyPlaneByPixel(const uint8_t* src, int srcStride, int srcColInc, uint8_t*
+     }
+ }
+ 
++// The DMA-buf of a gralloc-backed block. The block keeps owning the fd.
++int dmabufFd(const C2Handle* handle) {
++    native_handle_t* grallocHandle = android::UnwrapNativeCodec2GrallocHandle(handle);
++    if (!grallocHandle) return -1;
++    int fd = grallocHandle->numFds > 0 ? grallocHandle->data[0] : -1;
++    native_handle_delete(grallocHandle);
++    return fd;
++}
++
++// GE2D finds the chroma plane of single-buffer NV12/NV21 at stride * rows. Returns that row
++// count, or 0 when the chroma plane doesn't start on a row boundary after the luma plane.
++uint32_t semiPlanarRows(const uint8_t* y, const uint8_t* uv, int32_t stride) {
++    if (stride <= 0 || uv <= y || (uv - y) % stride != 0) return 0;
++    return static_cast<uint32_t>((uv - y) / stride);
++}
++
++// Row stride of plane 0 from gralloc's own metadata, or 0. Blocks that come from a BufferQueue
++// (an encoder input surface) carry no stride in their Codec2 handle.
++uint32_t grallocStrideBytes(const C2ConstGraphicBlock& block) {
++    uint32_t width, height, format, stride, igbpSlot, generation;
++    uint64_t usage, igbpId;
++    android::_UnwrapNativeCodec2GrallocMetadata(block.handle(), &width, &height, &format, &usage,
++                                                &stride, &generation, &igbpId, &igbpSlot);
++    native_handle_t* grallocHandle = android::UnwrapNativeCodec2GrallocHandle(block.handle());
++    if (!grallocHandle) return 0;
++    sp<GraphicBuffer> buffer = new GraphicBuffer(grallocHandle, GraphicBuffer::CLONE_HANDLE, width,
++                                                 height, format, 1, usage, stride);
++    native_handle_delete(grallocHandle);
++
++    std::vector<ui::PlaneLayout> layouts;
++    if (buffer->initCheck() != OK ||
++        GraphicBufferMapper::get().getPlaneLayouts(buffer->handle, &layouts) != OK ||
++        layouts.empty() || layouts[0].offsetInBytes != 0) {
++        return 0;
++    }
++    uint64_t modifier = 0;
++    GraphicBufferMapper::get().getPixelFormatModifier(buffer->handle, &modifier);
++    ALOGI("Unmapped RGBA input: %ux%u format %u usage %#" PRIx64 " modifier %#" PRIx64
++          " stride %" PRId64 " bytes, %zu plane(s), total %" PRId64 " bytes",
++          width, height, format, usage, modifier, layouts[0].strideInBytes, layouts.size(),
++          layouts[0].totalSizeInBytes);
++    return static_cast<uint32_t>(layouts[0].strideInBytes);
++}
++
++// Says once per reason why a frame is not converted on GE2D.
++bool ge2dSkip(const char* reason) {
++    static const char* lastReason = nullptr;
++    if (reason != lastReason) {
++        ALOGI("Not converting on GE2D: %s", reason);
++        lastReason = reason;
++    }
++    return false;
++}
++
+ }  // namespace
+ 
++FormatConverter::FormatConverter() = default;
++FormatConverter::~FormatConverter() {
++    ALOGI("Input frames: %u zero-copy, %u converted on GE2D (%.1f ms each), %u converted on the "
++          "CPU (%.1f ms each)",
++          mZeroCopyFrames, mGe2dFrames, mGe2dFrames ? mGe2dNs / 1e6 / mGe2dFrames : 0.0,
++          mCpuFrames, mCpuFrames ? mCpuNs / 1e6 / mCpuFrames : 0.0);
++}
++
+ ImplDefinedToRGBXMap::ImplDefinedToRGBXMap(sp<GraphicBuffer> buf, uint8_t* addr, int rowInc)
+       : mBuffer(std::move(buf)), mAddr(addr), mRowInc(rowInc) {}
+ 
+@@ -126,6 +195,12 @@ c2_status_t FormatConverter::initialize(VideoPixelFormat outFormat, const ui::Si
+     mTempPlaneV =
+             std::unique_ptr<uint8_t[]>(new uint8_t[mVisibleSize.width * mVisibleSize.height / 4]);
+ 
++    if (mOutFormat == VideoPixelFormat::NV12 &&
++        property_get_bool("ro.vendor.v4l2_codec2.ge2d_convert", false)) {
++        mGe2d = meson::Ge2d::open();
++        ALOGI("GE2D input conversion %s", mGe2d ? "enabled" : "unavailable, using libyuv");
++    }
++
+     // Allocate graphic blocks for format conversion.
+     uint32_t requested_buffer_count = std::max(1u, inputCount);
+     c2_status_t status = allocateBuffers(requested_buffer_count);
+@@ -181,6 +256,11 @@ c2_status_t FormatConverter::convertBlock(uint64_t frameIndex,
+                                           const C2ConstGraphicBlock& inputBlock,
+                                           C2ConstGraphicBlock* convertedBlock) {
+     ATRACE_CALL();
++    uint32_t unmappedStride = 0;
++    if (isUnmappedRgb(inputBlock, &unmappedStride)) {
++        return convertUnmappedRgb(frameIndex, inputBlock, unmappedStride, convertedBlock);
++    }
++
+     const C2GraphicView& inputView = inputBlock.map().get();
+     C2PlanarLayout inputLayout = inputView.layout();
+ 
+@@ -218,6 +298,7 @@ c2_status_t FormatConverter::convertBlock(uint64_t frameIndex,
+ 
+     if (inputFormat == mOutFormat) {
+         ALOGV("Zero-Copy is applied");
++        mZeroCopyFrames++;
+         mGraphicBlocks.emplace_back(new BlockEntry(frameIndex));
+         *convertedBlock = inputBlock;
+         return C2_OK;
+@@ -231,6 +312,20 @@ c2_status_t FormatConverter::convertBlock(uint64_t frameIndex,
+     BlockEntry* entry = mAvailableQueue.front();
+     std::shared_ptr<C2GraphicBlock> outputBlock = entry->mBlock;
+ 
++    const nsecs_t convertStart = systemTime(SYSTEM_TIME_MONOTONIC);
++    if (mGe2d &&
++        convertWithGe2d(inputBlock, &inputView, inputLayout, inputFormat, idMap.get(), *outputBlock)) {
++        mGe2dNs += systemTime(SYSTEM_TIME_MONOTONIC) - convertStart;
++        ALOGV("convertBlock(frame_index=%" PRIu64 ", format=%s) on GE2D", frameIndex,
++              videoPixelFormatToString(inputFormat).c_str());
++        mGe2dFrames++;
++        entry->mAssociatedFrameIndex = frameIndex;
++        mAvailableQueue.pop();
++        *convertedBlock =
++                outputBlock->share(C2Rect(mVisibleSize.width, mVisibleSize.height), C2Fence());
++        return C2_OK;
++    }
++
+     C2GraphicView outputView = outputBlock->map().get();
+     C2PlanarLayout outputLayout = outputView.layout();
+     uint8_t* dstY = outputView.data()[C2PlanarLayout::PLANE_Y];
+@@ -322,6 +417,8 @@ c2_status_t FormatConverter::convertBlock(uint64_t frameIndex,
+ 
+     ALOGV("convertBlock(frame_index=%" PRIu64 ", format=%s)", frameIndex,
+           videoPixelFormatToString(inputFormat).c_str());
++    mCpuFrames++;
++    mCpuNs += systemTime(SYSTEM_TIME_MONOTONIC) - convertStart;
+     entry->mAssociatedFrameIndex = frameIndex;
+     mAvailableQueue.pop();
+ 
+@@ -330,6 +427,155 @@ c2_status_t FormatConverter::convertBlock(uint64_t frameIndex,
+     return C2_OK;
+ }
+ 
++// static
++bool FormatConverter::isUnmappedRgb(const C2ConstGraphicBlock& block, uint32_t* strideBytes) {
++    uint32_t width, height, format, stride, igbpSlot, generation;
++    uint64_t usage, igbpId;
++    android::_UnwrapNativeCodec2GrallocMetadata(block.handle(), &width, &height, &format, &usage,
++                                                &stride, &generation, &igbpId, &igbpSlot);
++    if (format != HAL_PIXEL_FORMAT_RGBA_8888 && format != HAL_PIXEL_FORMAT_RGBX_8888) return false;
++    if (usage & GRALLOC_USAGE_SW_READ_MASK) return false;
++    *strideBytes = stride * 4;
++    return true;
++}
++
++c2_status_t FormatConverter::convertUnmappedRgb(uint64_t frameIndex,
++                                                const C2ConstGraphicBlock& inputBlock,
++                                                uint32_t strideBytes,
++                                                C2ConstGraphicBlock* convertedBlock) {
++    if (!isReady()) {
++        ALOGV("There is no available block for conversion");
++        return C2_NO_MEMORY;
++    }
++    BlockEntry* entry = mAvailableQueue.front();
++
++    if (strideBytes == 0) {
++        // The same for every buffer of the surface, so ask gralloc once.
++        if (mUnmappedStrideBytes == 0) mUnmappedStrideBytes = grallocStrideBytes(inputBlock);
++        strideBytes = mUnmappedStrideBytes;
++    }
++
++    C2PlanarLayout layout = {};
++    layout.type = C2PlanarLayout::TYPE_RGB;
++    layout.planes[C2PlanarLayout::PLANE_R].colInc = 4;
++    layout.planes[C2PlanarLayout::PLANE_R].rowInc = static_cast<int32_t>(strideBytes);
++    layout.planes[C2PlanarLayout::PLANE_R].offset = 0;
++    layout.planes[C2PlanarLayout::PLANE_B].offset = 2;
++
++    const nsecs_t convertStart = systemTime(SYSTEM_TIME_MONOTONIC);
++    if (!mGe2d || !convertWithGe2d(inputBlock, nullptr, layout, VideoPixelFormat::ABGR, nullptr,
++                                   *entry->mBlock)) {
++        ALOGE("RGBA input without CPU access can only be converted by GE2D, which is %s",
++              property_get_bool("ro.vendor.v4l2_codec2.ge2d_convert", false)
++                      ? "unavailable or refused the buffer"
++                      : "disabled (ro.vendor.v4l2_codec2.ge2d_convert)");
++        return C2_CORRUPTED;
++    }
++    mGe2dNs += systemTime(SYSTEM_TIME_MONOTONIC) - convertStart;
++    mGe2dFrames++;
++    entry->mAssociatedFrameIndex = frameIndex;
++    mAvailableQueue.pop();
++    *convertedBlock =
++            entry->mBlock->share(C2Rect(mVisibleSize.width, mVisibleSize.height), C2Fence());
++    return C2_OK;
++}
++
++bool FormatConverter::convertWithGe2d(const C2ConstGraphicBlock& inputBlock,
++                                      const C2GraphicView* inputView,
++                                      const C2PlanarLayout& inputLayout,
++                                      VideoPixelFormat inputFormat,
++                                      const ImplDefinedToRGBXMap* idMap,
++                                      C2GraphicBlock& outputBlock) {
++    // The mapped plane pointers start at the crop origin, so the plane offsets inside the
++    // DMA-buf are only known for a crop at (0, 0).
++    const C2Rect crop = inputBlock.crop();
++    if (crop.left != 0 || crop.top != 0) return ge2dSkip("input crop is not at the origin");
++    // The input is scaled to the encoded picture. That also covers the encoder rounding odd
++    // sizes up (an 854-wide screen is encoded 864 wide): the input is stretched to fill, which
++    // keeps stale padding out of the picture. Downscaling needs kernel patch 0074 (NV12 byte
++    // order) and is checked up to 4x per axis; a larger ratio goes to the CPU path.
++    if (crop.width == 0 || crop.height == 0 ||
++        crop.width > 4 * static_cast<uint32_t>(mVisibleSize.width) ||
++        crop.height > 4 * static_cast<uint32_t>(mVisibleSize.height)) {
++        return ge2dSkip("input is more than 4x the encoded size");
++    }
++
++    meson::Ge2dImage src;
++    src.fd = dmabufFd(inputBlock.handle());
++    src.width = inputBlock.width();
++    src.rect.width = crop.width;
++    src.rect.height = crop.height;
++    switch (inputFormat) {
++    case VideoPixelFormat::ABGR:
++        if (idMap) {
++            src.stride = idMap->rowInc();
++        } else {
++            const C2PlaneInfo& red = inputLayout.planes[C2PlanarLayout::PLANE_R];
++            const C2PlaneInfo& blue = inputLayout.planes[C2PlanarLayout::PLANE_B];
++            if (red.offset != 0 || blue.offset != 2 || red.colInc != 4) {
++                return ge2dSkip("input is not R,G,B,A");
++            }
++            src.stride = red.rowInc;
++        }
++        src.fourcc = meson::kGe2dFourccRgba8888;
++        src.height = inputBlock.height();
++        break;
++    case VideoPixelFormat::NV12:
++    case VideoPixelFormat::NV21: {
++        if (!inputView) return ge2dSkip("input is not mapped");
++        const uint8_t* y = inputView->data()[C2PlanarLayout::PLANE_Y];
++        const uint8_t* uv = std::min(inputView->data()[C2PlanarLayout::PLANE_U],
++                                     inputView->data()[C2PlanarLayout::PLANE_V]);
++        src.stride = inputLayout.planes[C2PlanarLayout::PLANE_Y].rowInc;
++        src.fourcc = (inputFormat == VideoPixelFormat::NV12) ? V4L2_PIX_FMT_NV12
++                                                               : V4L2_PIX_FMT_NV21;
++        src.height = semiPlanarRows(y, uv, src.stride);
++        if (src.height == 0) return ge2dSkip("input chroma is not on a row boundary");
++        break;
++    }
++    default:
++        // Three-plane input: gralloc's chroma stride is not always half the luma stride, which
++        // is the only layout GE2D addresses.
++        return ge2dSkip("three-plane input");
++    }
++
++    meson::Ge2dImage dst;
++    dst.fd = dmabufFd(outputBlock.handle());
++    dst.fourcc = V4L2_PIX_FMT_NV12;
++    dst.width = mCodedSize.width;
++    dst.rect.width = mVisibleSize.width;
++    dst.rect.height = mVisibleSize.height;
++    {
++        // Only the layout is needed; the hardware writes the pixels.
++        C2GraphicView outputView = outputBlock.map().get();
++        if (outputView.error() != C2_OK) return ge2dSkip("output can't be mapped");
++        const uint8_t* y = outputView.data()[C2PlanarLayout::PLANE_Y];
++        const uint8_t* u = outputView.data()[C2PlanarLayout::PLANE_U];
++        const uint8_t* v = outputView.data()[C2PlanarLayout::PLANE_V];
++        if (v != u + 1) return ge2dSkip("output is not NV12");
++        dst.stride = outputView.layout().planes[C2PlanarLayout::PLANE_Y].rowInc;
++        dst.height = semiPlanarRows(y, u, dst.stride);
++        if (dst.height == 0) return ge2dSkip("output chroma is not on a row boundary");
++    }
++
++    if (src.fd < 0 || dst.fd < 0) return ge2dSkip("no DMA-buf");
++
++    if (mGe2dFrames == 0) {
++        ALOGI("GE2D: %ux%u stride %u (%s) -> NV12 %ux%u stride %u, visible %ux%u",
++              src.width, src.height, src.stride, videoPixelFormatToString(inputFormat).c_str(),
++              dst.width, dst.height, dst.stride, dst.rect.width, dst.rect.height);
++    }
++
++    if (!mGe2d->blit(src, dst)) {
++        // A layout the engine can't take (or a buffer outside the CMA heap) fails the same way
++        // on every frame, so stop trying for this session.
++        ALOGW("GE2D conversion failed (%s), using libyuv from now on", mGe2d->lastError().c_str());
++        mGe2d.reset();
++        return false;
++    }
++    return true;
++}
++
+ c2_status_t FormatConverter::returnBlock(uint64_t frameIndex) {
+     ALOGV("returnBlock(frame_index=%" PRIu64 ")", frameIndex);
+ 
+diff --git a/common/include/v4l2_codec2/common/FormatConverter.h b/common/include/v4l2_codec2/common/FormatConverter.h
+index b4aacca..d9a4292 100644
+--- a/common/include/v4l2_codec2/common/FormatConverter.h
++++ b/common/include/v4l2_codec2/common/FormatConverter.h
+@@ -6,6 +6,7 @@
+ #define ANDROID_V4L2_CODEC2_COMMON_FORMAT_CONVERTER_H
+ 
+ #include <limits>
++#include <memory>
+ #include <queue>
+ #include <vector>
+ 
+@@ -15,6 +16,10 @@
+ 
+ #include <v4l2_codec2/common/VideoPixelFormat.h>
+ 
++namespace meson {
++class Ge2d;
++}  // namespace meson
++
+ namespace android {
+ 
+ class GraphicBuffer;
+@@ -44,7 +49,7 @@ private:
+ 
+ class FormatConverter {
+ public:
+-    ~FormatConverter() = default;
++    ~FormatConverter();
+ 
+     FormatConverter(const FormatConverter&) = delete;
+     FormatConverter& operator=(const FormatConverter&) = delete;
+@@ -64,6 +69,12 @@ public:
+     // Check if there is available block for conversion.
+     bool isReady() const { return !mAvailableQueue.empty(); }
+ 
++    // True for an RGBA_8888/RGBX_8888 block that was allocated without CPU read access, which
++    // gralloc refuses to lock: what SurfaceFlinger and GLES producers queue to an encoder's input
++    // surface. |strideBytes| receives its row stride, or 0 when the block doesn't carry one. Such
++    // a block can only be converted by hardware (GE2D).
++    static bool isUnmappedRgb(const C2ConstGraphicBlock& block, uint32_t* strideBytes);
++
+ private:
+     // The constant used by BlockEntry to indicate no frame is associated with the BlockEntry.
+     static constexpr uint64_t kNoFrameAssociated = ~static_cast<uint64_t>(0);
+@@ -86,7 +97,7 @@ private:
+         uint64_t mAssociatedFrameIndex = kNoFrameAssociated;
+     };
+ 
+-    FormatConverter() = default;
++    FormatConverter();
+ 
+     // Initialize format converter. This pre-allocates a set of graphic blocks with |codedSize| and
+     // |outFormat| for format conversion. This function should be called prior to other functions.
+@@ -96,6 +107,17 @@ private:
+     // Allocate a set of graphic blocks with |mCodedSize| and |mOutFormat| for format conversion.
+     c2_status_t allocateBuffers(uint32_t count);
+ 
++    // Convert |inputBlock| into |outputBlock| with the Amlogic GE2D instead of libyuv. Returns false when the buffers don't fit what the
++    // hardware can address or the blit fails; the caller then converts on the CPU.
++    // |inputView| may be nullptr for RGB input, whose pixels are not read on the CPU.
++    bool convertWithGe2d(const C2ConstGraphicBlock& inputBlock, const C2GraphicView* inputView,
++                         const C2PlanarLayout& inputLayout, VideoPixelFormat inputFormat,
++                         const ImplDefinedToRGBXMap* idMap, C2GraphicBlock& outputBlock);
++
++    // convertBlock() for a block isUnmappedRgb() is true for.
++    c2_status_t convertUnmappedRgb(uint64_t frameIndex, const C2ConstGraphicBlock& inputBlock,
++                                   uint32_t strideBytes, C2ConstGraphicBlock* convertedBlock);
++
+     // The array of block entries.
+     std::vector<std::unique_ptr<BlockEntry>> mGraphicBlocks;
+     // The queue of recording the raw pointers of available graphic blocks. The consumed block will
+@@ -106,6 +128,18 @@ private:
+     std::unique_ptr<uint8_t[]> mTempPlaneU;
+     std::unique_ptr<uint8_t[]> mTempPlaneV;
+ 
++    // The hardware 2D engine, or nullptr when it is absent, disabled by
++    // ro.vendor.v4l2_codec2.ge2d_convert, or has failed during this session.
++    std::unique_ptr<meson::Ge2d> mGe2d;
++    // How each input frame was handled, logged when the converter is destroyed.
++    uint32_t mZeroCopyFrames = 0;
++    uint32_t mGe2dFrames = 0;
++    uint32_t mCpuFrames = 0;
++    int64_t mGe2dNs = 0;
++    // Row stride of RGBA input that can't be mapped, once known.
++    uint32_t mUnmappedStrideBytes = 0;
++    int64_t mCpuNs = 0;
++
+     // The output pixel format.
+     VideoPixelFormat mOutFormat = VideoPixelFormat::UNKNOWN;
+     // The video frame visible size.
+diff --git a/ge2d/Android.bp b/ge2d/Android.bp
+new file mode 100644
+index 0000000..2352022
+--- /dev/null
++++ b/ge2d/Android.bp
+@@ -0,0 +1,55 @@
++package {
++    default_applicable_licenses: ["external_v4l2_codec2_license"],
++}
++
++// Synchronous DMA-buf blits on the Amlogic GE2D (V4L2 mem2mem "meson-ge2d").
++cc_library_static {
++    name: "libmeson_ge2d",
++    vendor_available: true,
++
++    srcs: ["Ge2d.cpp"],
++    export_include_dirs: ["include"],
++
++    shared_libs: ["liblog"],
++
++    cflags: [
++        "-Werror",
++        "-Wall",
++    ],
++}
++
++// On-device check of GE2D output against software references:
++// adb shell /vendor/bin/meson_ge2d_test
++cc_binary {
++    name: "meson_ge2d_test",
++    vendor: true,
++
++    srcs: ["tools/ge2d_test.cpp"],
++    static_libs: ["libmeson_ge2d"],
++    shared_libs: ["liblog"],
++
++    cflags: [
++        "-Werror",
++        "-Wall",
++    ],
++}
++
++// On-device check of the DRM writeback connector, which captures the primary
++// plane with GE2D. Needs DRM master, so stop Android's composer first:
++// adb shell 'stop; stop vendor.hwcomposer-3; /vendor/bin/meson_wb_test; start vendor.hwcomposer-3; start'
++cc_binary {
++    name: "meson_wb_test",
++    vendor: true,
++
++    srcs: ["tools/wb_test.cpp"],
++    static_libs: ["libmeson_ge2d"],
++    shared_libs: [
++        "libdrm",
++        "liblog",
++    ],
++
++    cflags: [
++        "-Werror",
++        "-Wall",
++    ],
++}
+diff --git a/ge2d/Ge2d.cpp b/ge2d/Ge2d.cpp
+new file mode 100644
+index 0000000..1946e62
+--- /dev/null
++++ b/ge2d/Ge2d.cpp
+@@ -0,0 +1,446 @@
++// Copyright 2026 The LineageOS Project
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#define LOG_TAG "MesonGe2d"
++
++#include <meson_ge2d/Ge2d.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <math.h>
++#include <poll.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include <linux/dma-buf.h>
++#include <linux/videodev2.h>
++
++#include <log/log.h>
++
++namespace meson {
++
++namespace {
++
++constexpr char kDriverName[] = "meson-ge2d";
++constexpr int kMaxVideoNodes = 32;
++// A 4K blit takes about 30 ms; the driver's own job timeout is longer.
++constexpr int kBlitTimeoutMs = 1000;
++
++// The driver's private interface. It has no UAPI header: these mirror
++// drivers/media/platform/amlogic/meson-ge2d/ge2d.c.
++constexpr uint32_t kCidFillColor = V4L2_CID_USER_BASE + 0x1080 + 3;
++
++struct Ge2dSecondSource {
++    int32_t fd;  // DMA-buf, or -1 to switch blending off
++    uint32_t pixelformat;
++    uint32_t width;
++    uint32_t height;
++    uint32_t bytesperline;
++    int32_t xOffset;
++    int32_t yOffset;
++    uint32_t blendOp;
++    uint32_t globalAlpha;
++    uint32_t constColor;
++    uint32_t defColor;
++    uint32_t colorKey;
++    uint32_t colorKeyMask;
++    uint32_t repeatX;
++    uint32_t repeatY;
++    uint32_t flags;
++    uint32_t reserved[2];
++};
++#define VIDIOC_MESON_GE2D_SET_SRC2 _IOW('V', BASE_VIDIOC_PRIVATE + 0, Ge2dSecondSource)
++
++// Without this flag the engine multiplies the source colour by its alpha
++// before the blend equation, on top of the equation's own source factor.
++constexpr uint32_t kSrc2FlagSrc1Premultiplied = 1u << 3;
++
++// blendOp: operation and factors for colour (bits 24, 20, 16) and alpha
++// (bits 8, 4, 0); the values are the GE2D_ALU_OP_CTRL fields.
++constexpr uint32_t kOpAdd = 0;
++constexpr uint32_t kColorOne = 1;
++constexpr uint32_t kColorSrcAlpha = 6;
++constexpr uint32_t kColorOneMinusSrcAlpha = 7;
++constexpr uint32_t kAlphaOne = 1;
++constexpr uint32_t kAlphaOneMinusSrcAlpha = 3;
++
++constexpr uint32_t blendOp(uint32_t colorSrcFactor) {
++    return (kOpAdd << 24) | (colorSrcFactor << 20) | (kColorOneMinusSrcAlpha << 16) |
++           (kOpAdd << 8) | (kAlphaOne << 4) | kAlphaOneMinusSrcAlpha;
++}
++
++constexpr uint32_t kOutput = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++constexpr uint32_t kCapture = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++
++int xioctl(int fd, unsigned long request, void* arg) {
++    int ret;
++    do {
++        ret = ioctl(fd, request, arg);
++    } while (ret < 0 && errno == EINTR);
++    return ret;
++}
++
++// The node number depends on which other V4L2 drivers probed first, so look
++// the device up by name. sysfs avoids opening (and so creating a session on)
++// the decoder and encoder nodes.
++std::string findDevice() {
++    for (int i = 0; i < kMaxVideoNodes; i++) {
++        char path[64];
++        snprintf(path, sizeof(path), "/sys/class/video4linux/video%d/name", i);
++        int fd = ::open(path, O_RDONLY | O_CLOEXEC);
++        if (fd < 0) continue;
++        char name[64] = {};
++        ssize_t len = read(fd, name, sizeof(name) - 1);
++        close(fd);
++        if (len <= 0) continue;
++        name[strcspn(name, "\n")] = '\0';
++        if (strcmp(name, kDriverName) == 0) {
++            return "/dev/video" + std::to_string(i);
++        }
++    }
++    return "";
++}
++
++bool sameLayout(const Ge2dImage& a, const Ge2dImage& b) {
++    return a.fourcc == b.fourcc && a.width == b.width && a.height == b.height &&
++           a.stride == b.stride && a.rect == b.rect && a.bt709 == b.bt709;
++}
++
++}  // namespace
++
++// static
++std::unique_ptr<Ge2d> Ge2d::open() {
++    std::string path = findDevice();
++    if (path.empty()) {
++        ALOGI("No %s video node", kDriverName);
++        return nullptr;
++    }
++
++    std::unique_ptr<Ge2d> ge2d(new Ge2d(path));
++    ge2d->mFd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
++    if (ge2d->mFd < 0) {
++        ALOGE("Failed to open %s: %s", path.c_str(), strerror(errno));
++        return nullptr;
++    }
++
++    struct v4l2_capability cap = {};
++    if (xioctl(ge2d->mFd, VIDIOC_QUERYCAP, &cap) < 0 ||
++        strcmp(reinterpret_cast<const char*>(cap.driver), kDriverName) != 0) {
++        ALOGE("%s is not a %s device", path.c_str(), kDriverName);
++        return nullptr;
++    }
++    return ge2d;
++}
++
++Ge2d::Ge2d(std::string path) : mPath(std::move(path)) {}
++
++Ge2d::~Ge2d() {
++    if (mFd >= 0) close(mFd);
++}
++
++bool Ge2d::fail(const char* what) {
++    mError = std::string(what) + ": " + strerror(errno);
++    ALOGE("%s", mError.c_str());
++    return false;
++}
++
++void Ge2d::teardown() {
++    mConfigured = false;
++    if (mFd >= 0) {
++        close(mFd);
++        mFd = -1;
++    }
++}
++
++bool Ge2d::setFormat(uint32_t type, const Ge2dImage& image, uint32_t* sizeImage) {
++    struct v4l2_format format = {};
++    format.type = type;
++    auto& pix = format.fmt.pix_mp;
++    pix.width = image.width;
++    pix.height = image.height;
++    pix.pixelformat = image.fourcc;
++    pix.field = V4L2_FIELD_NONE;
++    pix.num_planes = 1;
++    pix.plane_fmt[0].bytesperline = image.stride;
++    if (image.bt709) {
++        pix.colorspace = V4L2_COLORSPACE_REC709;
++        pix.ycbcr_enc = V4L2_YCBCR_ENC_709;
++    } else {
++        pix.colorspace = V4L2_COLORSPACE_SMPTE170M;
++        pix.ycbcr_enc = V4L2_YCBCR_ENC_601;
++    }
++
++    if (xioctl(mFd, VIDIOC_S_FMT, &format) < 0) return fail("VIDIOC_S_FMT");
++
++    // The driver rounds the stride up to 32 bytes and clamps the size. A blit
++    // into a layout other than the buffer's own would corrupt it.
++    if (pix.pixelformat != image.fourcc || pix.num_planes != 1 || pix.width != image.width ||
++        pix.height != image.height || pix.plane_fmt[0].bytesperline != image.stride) {
++        errno = EINVAL;
++        mError = "driver changed the layout to " + std::to_string(pix.width) + "x" +
++                 std::to_string(pix.height) + " stride " +
++                 std::to_string(pix.plane_fmt[0].bytesperline);
++        ALOGE("%s", mError.c_str());
++        return false;
++    }
++    *sizeImage = pix.plane_fmt[0].sizeimage;
++    return true;
++}
++
++bool Ge2d::setRect(uint32_t type, const Ge2dImage& image) {
++    if (image.rect.empty()) return true;
++
++    struct v4l2_selection selection = {};
++    // The selection ioctls take the non-multiplanar buffer types.
++    selection.type = (type == kOutput) ? V4L2_BUF_TYPE_VIDEO_OUTPUT : V4L2_BUF_TYPE_VIDEO_CAPTURE;
++    selection.target = (type == kOutput) ? V4L2_SEL_TGT_CROP : V4L2_SEL_TGT_COMPOSE;
++    selection.r.left = image.rect.left;
++    selection.r.top = image.rect.top;
++    selection.r.width = image.rect.width;
++    selection.r.height = image.rect.height;
++    if (xioctl(mFd, VIDIOC_S_SELECTION, &selection) < 0) return fail("VIDIOC_S_SELECTION");
++    return true;
++}
++
++bool Ge2d::setControl(uint32_t id, int32_t value) {
++    struct v4l2_control control = {};
++    control.id = id;
++    control.value = value;
++    if (xioctl(mFd, VIDIOC_S_CTRL, &control) < 0) return fail("VIDIOC_S_CTRL");
++    return true;
++}
++
++bool Ge2d::configure(const Ge2dImage& src, const Ge2dImage& dst, const Mode& mode) {
++    // A fresh file handle is a fresh driver context: no streaming queues, no
++    // stale buffers and every control at its default.
++    teardown();
++    mFd = ::open(mPath.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
++    if (mFd < 0) return fail("open");
++
++    // Rotation resets the capture format, so it goes before S_FMT. The
++    // driver's 90 turns the picture counter-clockwise.
++    switch (mode.transform) {
++    case Ge2dTransform::NONE:
++        break;
++    case Ge2dTransform::ROTATE_90:
++        if (!setControl(V4L2_CID_ROTATE, 270)) return false;
++        break;
++    case Ge2dTransform::ROTATE_180:
++        if (!setControl(V4L2_CID_ROTATE, 180)) return false;
++        break;
++    case Ge2dTransform::ROTATE_270:
++        if (!setControl(V4L2_CID_ROTATE, 90)) return false;
++        break;
++    case Ge2dTransform::FLIP_H:
++        if (!setControl(V4L2_CID_HFLIP, 1)) return false;
++        break;
++    case Ge2dTransform::FLIP_V:
++        if (!setControl(V4L2_CID_VFLIP, 1)) return false;
++        break;
++    }
++    if (mode.planeAlpha != 255 && !setControl(V4L2_CID_ALPHA_COMPONENT, mode.planeAlpha)) {
++        return false;
++    }
++    if (mode.fillColor && !setControl(kCidFillColor, static_cast<int32_t>(mode.fillColor))) {
++        return false;
++    }
++
++    if (!setFormat(kOutput, src, &mSrcSizeImage) || !setFormat(kCapture, dst, &mDstSizeImage) ||
++        !setRect(kOutput, src) || !setRect(kCapture, dst)) {
++        return false;
++    }
++
++    for (uint32_t type : {kOutput, kCapture}) {
++        struct v4l2_requestbuffers request = {};
++        request.count = 1;
++        request.type = type;
++        request.memory = V4L2_MEMORY_DMABUF;
++        if (xioctl(mFd, VIDIOC_REQBUFS, &request) < 0) return fail("VIDIOC_REQBUFS");
++    }
++    for (uint32_t type : {kOutput, kCapture}) {
++        if (xioctl(mFd, VIDIOC_STREAMON, &type) < 0) return fail("VIDIOC_STREAMON");
++    }
++
++    mSrc = src;
++    mDst = dst;
++    mMode = mode;
++    mConfigured = true;
++    return true;
++}
++
++// Makes |image| the engine's second source, which the blend equation calls
++// the destination colour, or switches blending off with nullptr. The driver
++// keys its import on the fd number alone, so bind for each blit and unbind
++// after it: a number reused for another buffer would otherwise keep the old
++// memory, and the driver would hold a reference to it.
++bool Ge2d::bindSecondSource(const Ge2dImage* image) {
++    Ge2dSecondSource info = {};
++    info.fd = -1;
++    if (image) {
++        info.fd = image->fd;
++        info.pixelformat = image->fourcc;
++        info.width = image->width;
++        info.height = image->height;
++        info.bytesperline = image->stride;
++        info.blendOp = blendOp(mMode.blendMode == Ge2dBlend::PREMULTIPLIED ? kColorOne
++                                                                           : kColorSrcAlpha);
++        info.flags = kSrc2FlagSrc1Premultiplied;
++    }
++    if (xioctl(mFd, VIDIOC_MESON_GE2D_SET_SRC2, &info) < 0) {
++        return fail("VIDIOC_MESON_GE2D_SET_SRC2");
++    }
++    return true;
++}
++
++bool Ge2d::queue(uint32_t type, int fd, uint32_t sizeImage) {
++    struct v4l2_plane plane = {};
++    plane.m.fd = fd;
++    // videobuf2 checks bytesused against the length passed here, before it
++    // looks at the DMA-buf itself, so it has to be the real buffer size.
++    off_t size = lseek(fd, 0, SEEK_END);
++    if (size < 0 || static_cast<uint64_t>(size) < sizeImage) {
++        errno = ENOSPC;
++        return fail(type == kOutput ? "source buffer too small" : "destination buffer too small");
++    }
++    plane.length = static_cast<uint32_t>(size);
++    plane.bytesused = (type == kOutput) ? sizeImage : 0;
++
++    struct v4l2_buffer buffer = {};
++    buffer.type = type;
++    buffer.memory = V4L2_MEMORY_DMABUF;
++    buffer.index = 0;
++    buffer.field = V4L2_FIELD_NONE;  // videobuf2 refuses FIELD_ANY on the source queue
++    buffer.m.planes = &plane;
++    buffer.length = 1;
++    if (xioctl(mFd, VIDIOC_QBUF, &buffer) < 0) {
++        return fail(type == kOutput ? "VIDIOC_QBUF source" : "VIDIOC_QBUF destination");
++    }
++    return true;
++}
++
++// Writes CPU-cached source pixels back to memory before the engine reads it.
++// videobuf2 leaves this to the exporter, the exporter only does it for a
++// device that has the buffer mapped (so after QBUF), and only when asked: the
++// Arm gralloc never asks, so a frame an app drew on the CPU can still sit in
++// the caches. A write-only sync flushes without discarding anything.
++bool Ge2d::flushForDevice(int fd) {
++    struct dma_buf_sync sync = {};
++    sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
++    if (xioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) < 0) return fail("DMA_BUF_IOCTL_SYNC");
++    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
++    if (xioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) < 0) return fail("DMA_BUF_IOCTL_SYNC");
++    return true;
++}
++
++bool Ge2d::dequeue(uint32_t type, int timeoutMs) {
++    struct pollfd pfd = {};
++    pfd.fd = mFd;
++    pfd.events = (type == kOutput) ? POLLOUT : POLLIN;
++
++    for (;;) {
++        struct v4l2_plane plane = {};
++        struct v4l2_buffer buffer = {};
++        buffer.type = type;
++        buffer.memory = V4L2_MEMORY_DMABUF;
++        buffer.m.planes = &plane;
++        buffer.length = 1;
++        if (xioctl(mFd, VIDIOC_DQBUF, &buffer) == 0) {
++            if (buffer.flags & V4L2_BUF_FLAG_ERROR) {
++                errno = EIO;
++                return fail("blit");
++            }
++            return true;
++        }
++        if (errno != EAGAIN) return fail("VIDIOC_DQBUF");
++
++        int ret = poll(&pfd, 1, timeoutMs);
++        if (ret < 0 && errno == EINTR) continue;
++        if (ret <= 0) {
++            if (ret == 0) errno = ETIMEDOUT;
++            return fail("poll");
++        }
++    }
++}
++
++// The engine hangs (the driver's watchdog resets it after 700 ms) on an
++// unscaled blit into an area narrower than the destination format. Only the
++// stride has to cover the buffer, so describe a picture whose used area
++// starts at the left edge by that area's width.
++static Ge2dImage trimWidth(Ge2dImage image) {
++    if (!image.rect.empty() && image.rect.left == 0 && image.rect.width < image.width) {
++        image.width = image.rect.width;
++    }
++    return image;
++}
++
++bool Ge2d::blit(const Ge2dImage& source, const Ge2dImage& destination, Ge2dTransform transform) {
++    Mode mode;
++    mode.transform = transform;
++    return run(trimWidth(source), trimWidth(destination), mode);
++}
++
++bool Ge2d::blend(const Ge2dImage& src, const Ge2dImage& dst, Ge2dBlend blendMode,
++                 uint8_t planeAlpha) {
++    if (!src.rect.empty() || !dst.rect.empty() || src.width != dst.width ||
++        src.height != dst.height || dst.fourcc != kGe2dFourccRgba8888) {
++        errno = EINVAL;
++        return fail("blend needs equal sizes, no rects and an RGBA destination");
++    }
++    Mode mode;
++    mode.blend = true;
++    mode.blendMode = blendMode;
++    mode.planeAlpha = planeAlpha;
++    return run(src, dst, mode);
++}
++
++bool Ge2d::fill(const Ge2dImage& dst, uint8_t red, uint8_t green, uint8_t blue, uint8_t alpha) {
++    // The driver takes the colour in the source's format, and the source is
++    // |dst| itself: for YUV the conversion is done here (BT.601 limited
++    // range, the driver's default matrix).
++    uint32_t c0 = red, c1 = green, c2 = blue;
++    if (dst.fourcc == V4L2_PIX_FMT_NV12 || dst.fourcc == V4L2_PIX_FMT_NV21) {
++        const double r = red, g = green, b = blue;
++        c0 = static_cast<uint32_t>(lround(16 + (65.481 * r + 128.553 * g + 24.966 * b) / 255));
++        c1 = static_cast<uint32_t>(lround(128 + (-37.797 * r - 74.203 * g + 112.0 * b) / 255));
++        c2 = static_cast<uint32_t>(lround(128 + (112.0 * r - 93.786 * g - 18.214 * b) / 255));
++    }
++    Mode mode;
++    mode.fillColor = (c0 << 24) | (c1 << 16) | (c2 << 8) | alpha;
++    if (mode.fillColor == 0) {
++        errno = ERANGE;
++        return fail("a fill colour of all zeroes means no fill to the driver");
++    }
++    // The engine reads no source pixels in fill mode, but mem2mem still wants
++    // a source buffer: queue the destination on both sides.
++    return run(dst, dst, mode);
++}
++
++bool Ge2d::run(const Ge2dImage& src, const Ge2dImage& dst, const Mode& mode) {
++    if (src.fd < 0 || dst.fd < 0) {
++        errno = EBADF;
++        return fail("blit");
++    }
++
++    if (!mConfigured || !(mode == mMode) || !sameLayout(src, mSrc) || !sameLayout(dst, mDst)) {
++        if (!configure(src, dst, mode)) {
++            teardown();
++            return false;
++        }
++    }
++
++    // A failed or timed-out job leaves buffers owned by the driver; drop the
++    // context so the next blit starts clean.
++    if ((mode.blend && !bindSecondSource(&dst)) || !queue(kOutput, src.fd, mSrcSizeImage) ||
++        !flushForDevice(src.fd) || (mode.blend && !flushForDevice(dst.fd)) ||
++        !queue(kCapture, dst.fd, mDstSizeImage) || !dequeue(kCapture, kBlitTimeoutMs) ||
++        !dequeue(kOutput, kBlitTimeoutMs) || (mode.blend && !bindSecondSource(nullptr))) {
++        teardown();
++        return false;
++    }
++    return true;
++}
++
++}  // namespace meson
+diff --git a/ge2d/include/meson_ge2d/Ge2d.h b/ge2d/include/meson_ge2d/Ge2d.h
+new file mode 100644
+index 0000000..03d96cc
+--- /dev/null
++++ b/ge2d/include/meson_ge2d/Ge2d.h
+@@ -0,0 +1,156 @@
++// Copyright 2026 The LineageOS Project
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef MESON_GE2D_GE2D_H
++#define MESON_GE2D_GE2D_H
++
++#include <stdint.h>
++
++#include <memory>
++#include <string>
++
++namespace meson {
++
++// The fourcc to pass for bytes in R, G, B, A order (Android's RGBA_8888 and
++// RGBX_8888): V4L2_PIX_FMT_RGBA32 ('AB24'), as V4L2 defines it. Kernels
++// before the GE2D format-table fix (patch 0076) read 32-bit formats byte-
++// mirrored and needed 'RA24'. meson_ge2d_test probes it on the device.
++constexpr uint32_t kGe2dFourccRgba8888 = 'A' | ('B' << 8) | ('2' << 16) | ('4' << 24);
++
++// One transform per blit. The driver's rotate control reprograms its flip
++// state, so a rotation and a flip can't be combined.
++enum class Ge2dTransform {
++    NONE,
++    ROTATE_90,  // clockwise
++    ROTATE_180,
++    ROTATE_270,
++    FLIP_H,
++    FLIP_V,
++};
++
++// How blend() combines the source with what the destination already holds.
++enum class Ge2dBlend {
++    // The source colour is already multiplied by its alpha (Android's
++    // BlendMode::PREMULTIPLIED): dst = src + dst * (1 - src.a).
++    PREMULTIPLIED,
++    // Straight alpha (BlendMode::COVERAGE): dst = src * src.a + dst * (1 - src.a).
++    COVERAGE,
++};
++
++struct Ge2dRect {
++    uint32_t left = 0;
++    uint32_t top = 0;
++    uint32_t width = 0;
++    uint32_t height = 0;
++
++    bool empty() const { return width == 0 || height == 0; }
++    bool operator==(const Ge2dRect& o) const {
++        return left == o.left && top == o.top && width == o.width && height == o.height;
++    }
++};
++
++// A picture in one DMA-buf that starts at offset 0 and is physically
++// contiguous (the "linux,cma" heap; a system-heap buffer is refused by the
++// driver when it is queued).
++struct Ge2dImage {
++    int fd = -1;
++    // V4L2 fourcc of a single-buffer format: V4L2_PIX_FMT_NV12, _NV21, or
++    // kGe2dFourccRgba8888 for RGBA.
++    uint32_t fourcc = 0;
++    // Buffer size in pixels. For NV12/NV21 the chroma plane must start at
++    // stride * height, so with a padded luma plane pass the padded row count
++    // here and the visible area in |rect|.
++    uint32_t width = 0;
++    uint32_t height = 0;
++    // Bytes per line of plane 0. The driver needs a multiple of 32.
++    uint32_t stride = 0;
++    // Source: the area to read. Destination: the area to write. Empty = all.
++    Ge2dRect rect;
++    // Selects the BT.709 matrix for RGB <-> YUV instead of BT.601. YUV is
++    // always limited range, RGB full range. Read from the YUV side.
++    bool bt709 = false;
++};
++
++// Synchronous blits on the Amlogic GE2D (V4L2 mem2mem "meson-ge2d"): format
++// conversion, scaling, rotation, flips, blending onto RGBA and colour fills.
++// Not thread-safe; use one instance per thread.
++//
++// blit() flushes CPU-written source pixels itself. To read the destination on
++// the CPU, start access to it afterwards (gralloc lock or DMA_BUF_IOCTL_SYNC),
++// or stale caches can be read.
++class Ge2d {
++public:
++    // Returns nullptr when the device has no GE2D node or it can't be opened.
++    static std::unique_ptr<Ge2d> open();
++    ~Ge2d();
++
++    Ge2d(const Ge2d&) = delete;
++    Ge2d& operator=(const Ge2d&) = delete;
++
++    // Blits |src| to |dst| and waits for the result. The V4L2 queues are set
++    // up on the first call and again whenever anything but the fds changes.
++    bool blit(const Ge2dImage& src, const Ge2dImage& dst,
++              Ge2dTransform transform = Ge2dTransform::NONE);
++
++    // Blends |src| over the pixels |dst| already holds. Both must be the same
++    // size with no rect, and |dst| must be RGBA: the engine reads the
++    // destination back as its second source, which takes packed formats only.
++    // The destination alpha becomes src.a + dst.a * (1 - src.a).
++    // |planeAlpha| below 255 is the engine's global source alpha (a layer's
++    // plane alpha). First checked by meson_ge2d_test; no caller uses it yet.
++    bool blend(const Ge2dImage& src, const Ge2dImage& dst, Ge2dBlend mode,
++               uint8_t planeAlpha = 255);
++
++    // Fills |dst| (RGBA, or NV12/NV21 as BT.601 limited-range YUV) with one
++    // colour. A colour of all zeroes means "no fill" to the driver, so it is
++    // refused here. Needs kernel patch 0074 (before it the engine copied
++    // instead of filling).
++    bool fill(const Ge2dImage& dst, uint8_t red, uint8_t green, uint8_t blue, uint8_t alpha);
++
++    // Why the last blit(), blend() or fill() failed.
++    const std::string& lastError() const { return mError; }
++
++private:
++    explicit Ge2d(std::string path);
++
++    // What a driver context is set up for, besides the two layouts.
++    struct Mode {
++        Ge2dTransform transform = Ge2dTransform::NONE;
++        bool blend = false;
++        Ge2dBlend blendMode = Ge2dBlend::PREMULTIPLIED;
++        uint8_t planeAlpha = 255;
++        uint32_t fillColor = 0;  // 0: copy the source
++
++        bool operator==(const Mode& o) const {
++            return transform == o.transform && blend == o.blend && blendMode == o.blendMode &&
++                   planeAlpha == o.planeAlpha && fillColor == o.fillColor;
++        }
++    };
++
++    bool run(const Ge2dImage& src, const Ge2dImage& dst, const Mode& mode);
++    bool configure(const Ge2dImage& src, const Ge2dImage& dst, const Mode& mode);
++    bool setControl(uint32_t id, int32_t value);
++    bool bindSecondSource(const Ge2dImage* image);
++    bool setFormat(uint32_t type, const Ge2dImage& image, uint32_t* sizeImage);
++    bool setRect(uint32_t type, const Ge2dImage& image);
++    bool queue(uint32_t type, int fd, uint32_t sizeImage);
++    bool flushForDevice(int fd);
++    bool dequeue(uint32_t type, int timeoutMs);
++    void teardown();
++    bool fail(const char* what);
++
++    const std::string mPath;
++    int mFd = -1;
++    bool mConfigured = false;
++    Ge2dImage mSrc;
++    Ge2dImage mDst;
++    Mode mMode;
++    uint32_t mSrcSizeImage = 0;
++    uint32_t mDstSizeImage = 0;
++    std::string mError;
++};
++
++}  // namespace meson
++
++#endif  // MESON_GE2D_GE2D_H
+diff --git a/ge2d/tools/ge2d_test.cpp b/ge2d/tools/ge2d_test.cpp
+new file mode 100644
+index 0000000..a5fdc91
+--- /dev/null
++++ b/ge2d/tools/ge2d_test.cpp
+@@ -0,0 +1,1155 @@
++// Copyright 2026 The LineageOS Project
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Checks GE2D blits against software references on the device. Buffers come
++// from the CMA DMA-buf heap, like the Arm gralloc's.
++
++#include <meson_ge2d/Ge2d.h>
++
++#include <algorithm>
++
++#include <fcntl.h>
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <linux/dma-buf.h>
++#include <linux/dma-heap.h>
++#include <linux/videodev2.h>
++
++#include <algorithm>
++#include <memory>
++#include <string>
++
++using meson::Ge2d;
++using meson::Ge2dBlend;
++using meson::Ge2dImage;
++using meson::Ge2dTransform;
++
++namespace {
++
++constexpr int kBlock = 32;  // side of one flat colour block, in pixels
++
++struct Buffer {
++    int fd = -1;
++    uint8_t* data = nullptr;
++    size_t size = 0;
++
++    explicit Buffer(size_t bytes) {
++        int heap = open("/dev/dma_heap/linux,cma", O_RDONLY | O_CLOEXEC);
++        if (heap < 0) {
++            perror("open /dev/dma_heap/linux,cma");
++            exit(2);
++        }
++        struct dma_heap_allocation_data alloc = {};
++        alloc.len = bytes;
++        alloc.fd_flags = O_RDWR | O_CLOEXEC;
++        if (ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &alloc) < 0) {
++            perror("DMA_HEAP_IOCTL_ALLOC");
++            exit(2);
++        }
++        close(heap);
++        fd = alloc.fd;
++        size = bytes;
++        data = static_cast<uint8_t*>(mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
++        if (data == MAP_FAILED) {
++            perror("mmap");
++            exit(2);
++        }
++        struct dma_buf_sync sync = {};
++        sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW;
++        ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
++        memset(data, 0x5a, size);
++    }
++    ~Buffer() {
++        munmap(data, size);
++        close(fd);
++    }
++};
++
++// The fourcc the driver wants for bytes in R, G, B, A order (Android's
++// RGBA_8888). Found by probeRgbaFourcc().
++uint32_t gRgbaFourcc = meson::kGe2dFourccRgba8888;
++
++Ge2dImage rgbaImage(const Buffer& buffer, uint32_t width, uint32_t height) {
++    Ge2dImage image;
++    image.fd = buffer.fd;
++    image.fourcc = gRgbaFourcc;
++    image.width = width;
++    image.height = height;
++    image.stride = width * 4;
++    return image;
++}
++
++Ge2dImage nv12Image(const Buffer& buffer, uint32_t width, uint32_t height) {
++    Ge2dImage image;
++    image.fd = buffer.fd;
++    image.fourcc = V4L2_PIX_FMT_NV12;
++    image.width = width;
++    image.height = height;
++    image.stride = width;
++    return image;
++}
++
++// Shifts the block pattern, so consecutive frames differ.
++int gPhase = 0;
++
++// Flat colour of the block that holds (x, y).
++void blockColor(int x, int y, uint8_t rgb[3]) {
++    int bx = x / kBlock + gPhase, by = y / kBlock;
++    rgb[0] = (bx * 37 + by * 91 + 20) & 0xff;
++    rgb[1] = (bx * 113 + by * 29 + 90) & 0xff;
++    rgb[2] = (bx * 59 + by * 151 + 160) & 0xff;
++}
++
++void fillBlocks(Buffer& buffer, int width, int height) {
++    for (int y = 0; y < height; y++) {
++        uint8_t* row = buffer.data + static_cast<size_t>(y) * width * 4;
++        for (int x = 0; x < width; x++) {
++            blockColor(x, y, row + x * 4);
++            row[x * 4 + 3] = 0xff;
++        }
++    }
++}
++
++// Every pixel differs from its neighbours, to check geometry exactly.
++void fillPositions(Buffer& buffer, int width, int height) {
++    for (int y = 0; y < height; y++) {
++        uint8_t* row = buffer.data + static_cast<size_t>(y) * width * 4;
++        for (int x = 0; x < width; x++) {
++            row[x * 4 + 0] = x & 0xff;
++            row[x * 4 + 1] = y & 0xff;
++            row[x * 4 + 2] = (x >> 8) | ((y >> 8) << 4);
++            row[x * 4 + 3] = 0xff;
++        }
++    }
++}
++
++// BT.601 limited-range YUV from full-range RGB.
++void rgbToYuv(const uint8_t rgb[3], double yuv[3]) {
++    double r = rgb[0], g = rgb[1], b = rgb[2];
++    yuv[0] = 16 + (65.481 * r + 128.553 * g + 24.966 * b) / 255;
++    yuv[1] = 128 + (-37.797 * r - 74.203 * g + 112.0 * b) / 255;
++    yuv[2] = 128 + (112.0 * r - 93.786 * g - 18.214 * b) / 255;
++}
++
++// Full-range RGB from BT.601 limited-range YUV, clamped.
++void yuvToRgb(double y, double u, double v, double rgb[3]) {
++    y = (y - 16) * 255 / 219;
++    u = (u - 128) * 255 / 224;
++    v = (v - 128) * 255 / 224;
++    rgb[0] = std::clamp(y + 1.402 * v, 0.0, 255.0);
++    rgb[1] = std::clamp(y - 0.344136 * u - 0.714136 * v, 0.0, 255.0);
++    rgb[2] = std::clamp(y + 1.772 * u, 0.0, 255.0);
++}
++
++struct Error {
++    double squares = 0;
++    long samples = 0;
++    int worst = 0;
++
++    void add(double expected, int actual) {
++        double diff = actual - expected;
++        squares += diff * diff;
++        samples++;
++        worst = std::max(worst, static_cast<int>(lround(fabs(diff))));
++    }
++    double psnr() const {
++        if (squares == 0) return INFINITY;
++        return 10 * log10(255.0 * 255.0 * samples / squares);
++    }
++};
++
++int gFailures = 0;
++int gKnownFailures = 0;
++// Set around checks that hit the driver's downscale-into-NV12 fault.
++bool gKnownFault = false;
++
++void report(const char* name, bool pass, const char* detail) {
++    bool known = !pass && gKnownFault;
++    printf("%-34s %s  %s\n", name, pass ? "PASS" : known ? "KNOWN" : "FAIL", detail);
++    if (known) {
++        gKnownFailures++;
++    } else if (!pass) {
++        gFailures++;
++    }
++}
++
++// Hands a buffer to the hardware (start = false) or back to the CPU. Without
++// it the CPU caches and the memory the engine uses can disagree.
++void cpuAccess(int fd, bool start) {
++    struct dma_buf_sync sync = {};
++    sync.flags = (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END) | DMA_BUF_SYNC_RW;
++    if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) < 0) perror("DMA_BUF_IOCTL_SYNC");
++}
++
++bool blit(Ge2d& ge2d, const char* name, const Ge2dImage& src, const Ge2dImage& dst,
++          Ge2dTransform transform = Ge2dTransform::NONE) {
++    cpuAccess(src.fd, false);
++    cpuAccess(dst.fd, false);
++    bool ok = ge2d.blit(src, dst, transform);
++    cpuAccess(src.fd, true);
++    cpuAccess(dst.fd, true);
++    if (!ok && name) report(name, false, ge2d.lastError().c_str());
++    return ok;
++}
++
++// Converts one flat colour with each 32-bit fourcc and keeps the one whose
++// luma and chroma come out right for R, G, B, A byte order.
++void probeRgbaFourcc(Ge2d& ge2d) {
++    const uint32_t candidates[] = {meson::kGe2dFourccRgba8888, V4L2_PIX_FMT_RGBA32,
++                                   V4L2_PIX_FMT_ABGR32, V4L2_PIX_FMT_ARGB32};
++    const uint8_t rgb[3] = {200, 100, 50};
++    double yuv[3];
++    rgbToYuv(rgb, yuv);
++
++    Buffer src(64 * 64 * 4), dst(64 * 64 * 3 / 2);
++    for (int i = 0; i < 64 * 64; i++) {
++        memcpy(src.data + i * 4, rgb, 3);
++        src.data[i * 4 + 3] = 0xff;
++    }
++    for (uint32_t fourcc : candidates) {
++        gRgbaFourcc = fourcc;
++        if (!blit(ge2d, nullptr, rgbaImage(src, 64, 64), nv12Image(dst, 64, 64))) continue;
++        const uint8_t* uv = dst.data + 64 * 64 + 16 * 64 + 32;
++        int y = dst.data[32 * 64 + 32];
++        bool match = fabs(y - yuv[0]) <= 3 && fabs(uv[0] - yuv[1]) <= 3 &&
++                     fabs(uv[1] - yuv[2]) <= 3;
++        printf("R,G,B,A bytes as '%c%c%c%c': yuv %d %d %d (expected %.0f %.0f %.0f)%s\n",
++               fourcc & 0xff, (fourcc >> 8) & 0xff, (fourcc >> 16) & 0xff, fourcc >> 24, y, uv[0],
++               uv[1], yuv[0], yuv[1], yuv[2], match ? "  <- match" : "");
++        if (match) {
++            if (fourcc != meson::kGe2dFourccRgba8888) {
++                printf("kGe2dFourccRgba8888 in Ge2d.h is wrong for this kernel\n");
++                gFailures++;
++            }
++            return;
++        }
++    }
++    printf("No 32-bit fourcc reads R,G,B,A bytes correctly\n");
++    gRgbaFourcc = meson::kGe2dFourccRgba8888;
++    gFailures++;
++}
++
++// Compares the centre of every block of an NV12 picture, |scale| times
++// smaller than the block pattern it was made from, with the reference.
++void checkNv12Blocks(const char* name, const Buffer& buffer, int width, int height, int stride,
++                     int uvOffset, int scale) {
++    Error luma, chroma;
++    int block = kBlock / scale;
++    for (int y = block / 2; y < height; y += block) {
++        for (int x = block / 2; x < width; x += block) {
++            uint8_t rgb[3];
++            double yuv[3];
++            blockColor(x * scale, y * scale, rgb);
++            rgbToYuv(rgb, yuv);
++            luma.add(yuv[0], buffer.data[y * stride + x]);
++            const uint8_t* uv = buffer.data + uvOffset + (y / 2) * stride + (x / 2) * 2;
++            chroma.add(yuv[1], uv[0]);
++            chroma.add(yuv[2], uv[1]);
++        }
++    }
++    char detail[128];
++    snprintf(detail, sizeof(detail), "Y %.1f dB (worst %d), UV %.1f dB (worst %d)", luma.psnr(),
++             luma.worst, chroma.psnr(), chroma.worst);
++    bool pass = luma.worst <= 3 && chroma.worst <= 3;
++    report(name, pass, detail);
++    if (!pass) {
++        for (int i = 0; i < 4; i++) {
++            int x = block / 2 + i * block, y = block / 2;
++            uint8_t rgb[3];
++            double yuv[3];
++            blockColor(x * scale, y * scale, rgb);
++            rgbToYuv(rgb, yuv);
++            const uint8_t* uv = buffer.data + uvOffset + (y / 2) * stride + (x / 2) * 2;
++            printf("    rgb %3d %3d %3d: expected yuv %3.0f %3.0f %3.0f, got %3d %3d %3d\n", rgb[0],
++                   rgb[1], rgb[2], yuv[0], yuv[1], yuv[2], buffer.data[y * stride + x], uv[0],
++                   uv[1]);
++        }
++    }
++}
++
++void testCopy(Ge2d& ge2d) {
++    const char* name = "copy RGBA 640x480";
++    Buffer src(640 * 480 * 4), dst(640 * 480 * 4);
++    fillPositions(src, 640, 480);
++    if (!blit(ge2d, name, rgbaImage(src, 640, 480), rgbaImage(dst, 640, 480))) return;
++    long wrong = 0, first = -1;
++    for (size_t i = 0; i < src.size; i++) {
++        if (src.data[i] != dst.data[i]) {
++            if (first < 0) first = i;
++            wrong++;
++        }
++    }
++    char detail[128];
++    snprintf(detail, sizeof(detail), "%ld bytes differ", wrong);
++    if (first >= 0) {
++        long at = first & ~3L;
++        snprintf(detail, sizeof(detail),
++                 "%ld bytes differ, first at %ld: %02x%02x%02x%02x became %02x%02x%02x%02x", wrong,
++                 first, src.data[at], src.data[at + 1], src.data[at + 2], src.data[at + 3],
++                 dst.data[at], dst.data[at + 1], dst.data[at + 2], dst.data[at + 3]);
++    }
++    report(name, wrong == 0, detail);
++}
++
++void testRgbToNv12(Ge2d& ge2d) {
++    const char* name = "RGBA -> NV12 640x480";
++    Buffer src(640 * 480 * 4), dst(640 * 480 * 3 / 2);
++    fillBlocks(src, 640, 480);
++    if (!blit(ge2d, name, rgbaImage(src, 640, 480), nv12Image(dst, 640, 480))) return;
++    checkNv12Blocks(name, dst, 640, 480, 640, 640 * 480, 1);
++}
++
++void testNv12ToRgb(Ge2d& ge2d) {
++    const char* name = "NV12 -> RGBA 640x480";
++    Buffer src(640 * 480 * 3 / 2), dst(640 * 480 * 4);
++    for (int y = 0; y < 480; y++) {
++        for (int x = 0; x < 640; x++) {
++            uint8_t rgb[3];
++            double yuv[3];
++            blockColor(x, y, rgb);
++            rgbToYuv(rgb, yuv);
++            src.data[y * 640 + x] = lround(yuv[0]);
++            uint8_t* uv = src.data + 640 * 480 + (y / 2) * 640 + (x / 2) * 2;
++            uv[0] = lround(yuv[1]);
++            uv[1] = lround(yuv[2]);
++        }
++    }
++    if (!blit(ge2d, name, nv12Image(src, 640, 480), rgbaImage(dst, 640, 480))) return;
++
++    Error error;
++    for (int y = kBlock / 2; y < 480; y += kBlock) {
++        for (int x = kBlock / 2; x < 640; x += kBlock) {
++            uint8_t rgb[3];
++            blockColor(x, y, rgb);
++            const uint8_t* pixel = dst.data + (y * 640 + x) * 4;
++            for (int c = 0; c < 3; c++) error.add(rgb[c], pixel[c]);
++        }
++    }
++    char detail[96];
++    snprintf(detail, sizeof(detail), "RGB %.1f dB (worst %d)", error.psnr(), error.worst);
++    report(name, error.worst <= 4, detail);
++    if (error.worst > 4) {
++        for (int i = 0; i < 4; i++) {
++            int x = kBlock / 2 + i * kBlock, y = kBlock / 2;
++            uint8_t rgb[3];
++            blockColor(x, y, rgb);
++            const uint8_t* pixel = dst.data + (y * 640 + x) * 4;
++            printf("    expected rgb %3d %3d %3d, got %3d %3d %3d %3d\n", rgb[0], rgb[1], rgb[2],
++                   pixel[0], pixel[1], pixel[2], pixel[3]);
++        }
++    }
++}
++
++void testGeometry(Ge2d& ge2d, const char* name, Ge2dTransform transform) {
++    const int w = 640, h = 480;
++    bool swap = transform == Ge2dTransform::ROTATE_90 || transform == Ge2dTransform::ROTATE_270;
++    const int dw = swap ? h : w, dh = swap ? w : h;
++    Buffer src(w * h * 4), dst(dw * dh * 4);
++    fillPositions(src, w, h);
++    if (!blit(ge2d, name, rgbaImage(src, w, h), rgbaImage(dst, dw, dh), transform)) return;
++
++    long wrong = 0;
++    for (int y = 0; y < dh; y++) {
++        for (int x = 0; x < dw; x++) {
++            int sx = x, sy = y;
++            switch (transform) {
++            case Ge2dTransform::ROTATE_90:  // clockwise
++                sx = y;
++                sy = h - 1 - x;
++                break;
++            case Ge2dTransform::ROTATE_180:
++                sx = w - 1 - x;
++                sy = h - 1 - y;
++                break;
++            case Ge2dTransform::ROTATE_270:
++                sx = w - 1 - y;
++                sy = x;
++                break;
++            case Ge2dTransform::FLIP_H:
++                sx = w - 1 - x;
++                break;
++            case Ge2dTransform::FLIP_V:
++                sy = h - 1 - y;
++                break;
++            case Ge2dTransform::NONE:
++                break;
++            }
++            if (memcmp(dst.data + (y * dw + x) * 4, src.data + (sy * w + sx) * 4, 4) != 0) wrong++;
++        }
++    }
++    char detail[160];
++    snprintf(detail, sizeof(detail), "%ld of %d pixels differ", wrong, dw * dh);
++    if (wrong) {
++        const uint8_t* a = dst.data;
++        const uint8_t* b = dst.data + ((dh - 1) * dw + dw - 1) * 4;
++        snprintf(detail, sizeof(detail),
++                 "%ld of %d pixels differ; top-left holds source (%d,%d), bottom-right (%d,%d)",
++                 wrong, dw * dh, a[0] | ((a[2] & 0xf) << 8), a[1] | ((a[2] >> 4) << 8),
++                 b[0] | ((b[2] & 0xf) << 8), b[1] | ((b[2] >> 4) << 8));
++    }
++    report(name, wrong == 0, detail);
++}
++
++// The encoder's flow: a few source and destination buffers in rotation, a
++// new picture each time, same size in and out.
++void testStream(Ge2d& ge2d, int w, int h) {
++    char name[64];
++    snprintf(name, sizeof(name), "stream RGBA -> NV12 %dx%d", w, h);
++    const int buffers = 3, frames = 12;
++    std::unique_ptr<Buffer> src[buffers], dst[buffers];
++    for (int i = 0; i < buffers; i++) {
++        src[i] = std::make_unique<Buffer>(static_cast<size_t>(w) * h * 4);
++        dst[i] = std::make_unique<Buffer>(static_cast<size_t>(w) * h * 3 / 2);
++    }
++
++    int badFrames = 0, worst = 0;
++    for (int frame = 0; frame < frames; frame++) {
++        Buffer& from = *src[frame % buffers];
++        Buffer& to = *dst[frame % buffers];
++        gPhase = frame;
++        fillBlocks(from, w, h);
++        if (!blit(ge2d, name, rgbaImage(from, w, h), nv12Image(to, w, h))) {
++            gPhase = 0;
++            return;
++        }
++        Error error;
++        for (int y = kBlock / 2; y < h; y += kBlock) {
++            for (int x = kBlock / 2; x < w; x += kBlock) {
++                uint8_t rgb[3];
++                double yuv[3];
++                blockColor(x, y, rgb);
++                rgbToYuv(rgb, yuv);
++                error.add(yuv[0], to.data[y * w + x]);
++                const uint8_t* uv = to.data + w * h + (y / 2) * w + (x / 2) * 2;
++                error.add(yuv[1], uv[0]);
++                error.add(yuv[2], uv[1]);
++            }
++        }
++        if (error.worst > 3) badFrames++;
++        worst = std::max(worst, error.worst);
++    }
++    gPhase = 0;
++    char detail[96];
++    snprintf(detail, sizeof(detail), "%d of %d frames wrong, worst error %d", badFrames, frames,
++             worst);
++    report(name, badFrames == 0, detail);
++}
++
++double nowMs() {
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return now.tv_sec * 1e3 + now.tv_nsec / 1e6;
++}
++
++// The engine powers down after a second of idling. Checks the first blits
++// after that, on a fresh context like an encoder session's first frame, and
++// prints how long each took: one that returns much sooner than the others
++// was reported done before the hardware finished.
++void testColdStart(int w, int h) {
++    char name[64];
++    snprintf(name, sizeof(name), "cold start RGBA -> NV12 %dx%d", w, h);
++    Buffer src(static_cast<size_t>(w) * h * 4), dst(static_cast<size_t>(w) * h * 3 / 2);
++    fillBlocks(src, w, h);
++    Ge2dImage from = rgbaImage(src, w, h), to = nv12Image(dst, w, h);
++    cpuAccess(src.fd, false);
++    cpuAccess(dst.fd, false);
++
++    sleep(2);
++    std::unique_ptr<Ge2d> ge2d = Ge2d::open();
++    double times[4] = {};
++    bool ok = ge2d != nullptr;
++    int wrongFirst = 0;
++    for (int i = 0; ok && i < 4; i++) {
++        double start = nowMs();
++        ok = ge2d->blit(from, to);
++        times[i] = nowMs() - start;
++        if (i == 0 && ok) {
++            // Look at the result right away, as the encoder hardware would.
++            cpuAccess(dst.fd, true);
++            for (int y = kBlock / 2; y < h; y += kBlock) {
++                for (int x = kBlock / 2; x < w; x += kBlock) {
++                    uint8_t rgb[3];
++                    double yuv[3];
++                    blockColor(x, y, rgb);
++                    rgbToYuv(rgb, yuv);
++                    if (fabs(dst.data[y * w + x] - yuv[0]) > 3) wrongFirst++;
++                }
++            }
++            cpuAccess(dst.fd, false);
++        }
++    }
++    cpuAccess(src.fd, true);
++    cpuAccess(dst.fd, true);
++    char detail[128];
++    if (!ok) {
++        snprintf(detail, sizeof(detail), "%s", ge2d ? ge2d->lastError().c_str() : "open failed");
++    } else {
++        snprintf(detail, sizeof(detail), "first blit: %d blocks wrong; %.1f %.1f %.1f %.1f ms",
++                 wrongFirst, times[0], times[1], times[2], times[3]);
++    }
++    report(name, ok && wrongFirst == 0, detail);
++}
++
++void testScale(Ge2d& ge2d) {
++    const char* name = "RGBA 1280x720 -> NV12 640x360";
++    Buffer src(1280 * 720 * 4), dst(640 * 360 * 3 / 2);
++    fillBlocks(src, 1280, 720);
++    if (!blit(ge2d, name, rgbaImage(src, 1280, 720), nv12Image(dst, 640, 360))) return;
++    checkNv12Blocks(name, dst, 640, 360, 640, 640 * 360, 2);
++}
++
++void testScaleRgba(Ge2d& ge2d) {
++    const char* name = "RGBA 1280x720 -> RGBA 640x360";
++    Buffer src(1280 * 720 * 4), dst(640 * 360 * 4);
++    fillBlocks(src, 1280, 720);
++    if (!blit(ge2d, name, rgbaImage(src, 1280, 720), rgbaImage(dst, 640, 360))) return;
++
++    Error error;
++    for (int y = kBlock / 4; y < 360; y += kBlock / 2) {
++        for (int x = kBlock / 4; x < 640; x += kBlock / 2) {
++            uint8_t rgb[3];
++            blockColor(x * 2, y * 2, rgb);
++            for (int c = 0; c < 3; c++) error.add(rgb[c], dst.data[(y * 640 + x) * 4 + c]);
++        }
++    }
++    char detail[96];
++    snprintf(detail, sizeof(detail), "RGB %.1f dB (worst %d)", error.psnr(), error.worst);
++    report(name, error.worst <= 3, detail);
++}
++
++void testScaleNv12(Ge2d& ge2d) {
++    const char* name = "NV12 1280x720 -> NV12 640x360";
++    Buffer src(1280 * 720 * 3 / 2), dst(640 * 360 * 3 / 2);
++    for (int y = 0; y < 720; y++) {
++        for (int x = 0; x < 1280; x++) {
++            uint8_t rgb[3];
++            double yuv[3];
++            blockColor(x, y, rgb);
++            rgbToYuv(rgb, yuv);
++            src.data[y * 1280 + x] = lround(yuv[0]);
++            uint8_t* uv = src.data + 1280 * 720 + (y / 2) * 1280 + (x / 2) * 2;
++            uv[0] = lround(yuv[1]);
++            uv[1] = lround(yuv[2]);
++        }
++    }
++    if (!blit(ge2d, name, nv12Image(src, 1280, 720), nv12Image(dst, 640, 360))) return;
++    checkNv12Blocks(name, dst, 640, 360, 640, 640 * 360, 2);
++}
++
++// The layout the Arm gralloc gives the encoder: 1080 visible rows in a
++// 1088-row luma plane, chroma after it. |chromaRows| is how many chroma rows
++// the buffer really holds (gralloc only allocates the visible 540).
++void testPadded(Ge2d& ge2d, const char* name, int chromaRows) {
++    const int w = 1920, h = 1080, rows = 1088;
++    Buffer src(w * h * 4), dst(w * (rows + chromaRows));
++    fillBlocks(src, w, h);
++    Ge2dImage image = nv12Image(dst, w, rows);
++    image.rect.width = w;
++    image.rect.height = h;
++    if (chromaRows < rows / 2) {
++        // The engine addresses chroma for all 1088 rows, so a buffer without
++        // them must be refused rather than overrun.
++        bool refused = !blit(ge2d, nullptr, rgbaImage(src, w, h), image);
++        report(name, refused, refused ? "refused, as it must be" : "accepted a short buffer");
++        return;
++    }
++    if (!blit(ge2d, name, rgbaImage(src, w, h), image)) return;
++    checkNv12Blocks(name, dst, w, h, w, w * rows, 1);
++}
++
++// An odd width in the encoder: 864 used columns in an 896-wide NV12 buffer.
++void testNarrow(Ge2d& ge2d) {
++    const char* name = "NV12 864 wide in 896 stride";
++    const int w = 864, h = 480, stride = 896;
++    Buffer src(w * h * 4), dst(stride * h * 3 / 2);
++    fillBlocks(src, w, h);
++    Ge2dImage image = nv12Image(dst, stride, h);
++    image.rect.width = w;
++    image.rect.height = h;
++    if (!blit(ge2d, name, rgbaImage(src, w, h), image)) return;
++    checkNv12Blocks(name, dst, w, h, stride, stride * h, 1);
++}
++
++// A screen recording: an 854-wide RGBA screen (gralloc stride 864 pixels)
++// stretched into the encoder's 864 columns of an 896-wide NV12 buffer. Grey
++// rises 8 levels a pixel and wraps every 32, so a correct picture steps down
++// once per 32 columns; columns out of order (such as reversed 8-pixel groups)
++// step down far more often.
++void testScreenStretch(Ge2d& ge2d, int srcWidth) {
++    char name[64];
++    snprintf(name, sizeof(name), "sawtooth RGBA %d -> NV12 864", srcWidth);
++    const int h = 480, srcStride = 864, w = 864, dstStride = 896;
++    Buffer src(srcStride * 4 * h), dst(dstStride * h * 3 / 2);
++    for (int y = 0; y < h; y++) {
++        uint8_t* row = src.data + static_cast<size_t>(y) * srcStride * 4;
++        for (int x = 0; x < srcWidth; x++) {
++            row[x * 4 + 0] = row[x * 4 + 1] = row[x * 4 + 2] = (x * 8) & 0xff;
++            row[x * 4 + 3] = 0xff;
++        }
++    }
++    Ge2dImage from = rgbaImage(src, srcStride, h);
++    from.rect.width = srcWidth;
++    from.rect.height = h;
++    Ge2dImage to = nv12Image(dst, dstStride, h);
++    to.rect.width = w;
++    to.rect.height = h;
++    if (!blit(ge2d, name, from, to)) return;
++
++    const uint8_t* row = dst.data + 240 * dstStride;
++    // Count each wrap once: stretching filters it over two or three columns.
++    int drops = 0;
++    bool falling = false;
++    for (int x = 1; x < w; x++) {
++        bool drop = row[x] + 3 < row[x - 1];
++        if (drop && !falling) drops++;
++        falling = drop;
++    }
++    // About w / 32 wraps (stretched by w / srcWidth), plus a little slack.
++    const int expected = w / 32 + 1;
++    char detail[96];
++    snprintf(detail, sizeof(detail), "%d steps down in %d columns (about %d expected)", drops, w,
++             expected);
++    report(name, drops <= expected + 2, detail);
++    if (drops > expected + 2) {
++        printf("    Y:");
++        for (int x = 0; x < 24; x++) printf(" %d", row[x]);
++        printf("\n");
++    }
++}
++
++void testCrop(Ge2d& ge2d) {
++    const char* name = "crop 640x352 of RGBA, 2x up";
++    Buffer src(1280 * 720 * 4), dst(1280 * 704 * 3 / 2);
++    fillBlocks(src, 1280, 720);
++    Ge2dImage image = rgbaImage(src, 1280, 720);
++    image.rect = {320, 160, 640, 352};
++    if (!blit(ge2d, name, image, nv12Image(dst, 1280, 704))) return;
++
++    Error luma;
++    for (int y = kBlock; y < 704; y += 2 * kBlock) {
++        for (int x = kBlock; x < 1280; x += 2 * kBlock) {
++            uint8_t rgb[3];
++            double yuv[3];
++            blockColor(320 + x / 2, 160 + y / 2, rgb);
++            rgbToYuv(rgb, yuv);
++            luma.add(yuv[0], dst.data[y * 1280 + x]);
++        }
++    }
++    char detail[64];
++    snprintf(detail, sizeof(detail), "Y %.1f dB (worst %d)", luma.psnr(), luma.worst);
++    report(name, luma.worst <= 3, detail);
++}
++
++// Alpha of the source block that holds (x, y): every blend weight from
++// transparent to opaque, in a different rhythm than the colours.
++int blockAlpha(int x, int y) {
++    static const int kAlphas[] = {0, 64, 128, 192, 255};
++    return kAlphas[(x / kBlock + 2 * (y / kBlock)) % 5];
++}
++
++// Source-over blending onto an RGBA picture, against the blend equation.
++// The source is the block pattern with a per-block alpha (or opaque, when
++// |planeAlpha| carries the weight); the background is the same pattern one
++// phase on, with alpha 128, so both colour and alpha have something to mix.
++void testBlend(Ge2d& ge2d, const char* name, Ge2dBlend mode, int planeAlpha) {
++    const int w = 640, h = 480;
++    Buffer src(w * h * 4), dst(w * h * 4), background(w * h * 4);
++    const bool perPixel = planeAlpha == 255;
++
++    fillBlocks(src, w, h);
++    for (int y = 0; y < h; y++) {
++        for (int x = 0; x < w; x++) {
++            uint8_t* pixel = src.data + (y * w + x) * 4;
++            int alpha = perPixel ? blockAlpha(x, y) : 255;
++            pixel[3] = alpha;
++            if (mode == Ge2dBlend::PREMULTIPLIED) {
++                for (int c = 0; c < 3; c++) pixel[c] = (pixel[c] * alpha + 127) / 255;
++            }
++        }
++    }
++    gPhase = 3;
++    fillBlocks(background, w, h);
++    gPhase = 0;
++    for (int i = 0; i < w * h; i++) background.data[i * 4 + 3] = 128;
++    memcpy(dst.data, background.data, dst.size);
++
++    cpuAccess(src.fd, false);
++    cpuAccess(dst.fd, false);
++    bool ok = ge2d.blend(rgbaImage(src, w, h), rgbaImage(dst, w, h), mode, planeAlpha);
++    cpuAccess(src.fd, true);
++    cpuAccess(dst.fd, true);
++    if (!ok) {
++        report(name, false, ge2d.lastError().c_str());
++        return;
++    }
++
++    // What the engine does with a plane alpha on top of a pixel alpha is not
++    // documented; the opaque source used for it makes the product plain.
++    Error color, alpha;
++    char samples[5][128] = {};
++    for (int y = kBlock / 2; y < h; y += kBlock) {
++        for (int x = kBlock / 2; x < w; x += kBlock) {
++            const uint8_t* s = src.data + (y * w + x) * 4;
++            const uint8_t* b = background.data + (y * w + x) * 4;
++            const uint8_t* d = dst.data + (y * w + x) * 4;
++            double a = s[3] / 255.0 * planeAlpha / 255.0;
++            double expected[4];
++            for (int c = 0; c < 3; c++) {
++                // A premultiplied colour is scaled by the plane alpha only.
++                double weight = mode == Ge2dBlend::PREMULTIPLIED ? planeAlpha / 255.0 : a;
++                expected[c] = s[c] * weight + b[c] * (1 - a);
++                color.add(expected[c], d[c]);
++            }
++            expected[3] = 255 * a + b[3] * (1 - a);
++            alpha.add(expected[3], d[3]);
++            // One sample per source alpha, for the failure report.
++            int slot = perPixel ? (x / kBlock + 2 * (y / kBlock)) % 5 : 0;
++            if (!samples[slot][0]) {
++                snprintf(samples[slot], sizeof(samples[slot]),
++                         "    src %3d %3d %3d %3d over %3d %3d %3d %3d: expected %3.0f %3.0f %3.0f "
++                         "%3.0f, got %3d %3d %3d %3d",
++                         s[0], s[1], s[2], s[3], b[0], b[1], b[2], b[3], expected[0], expected[1],
++                         expected[2], expected[3], d[0], d[1], d[2], d[3]);
++            }
++        }
++    }
++    char detail[128];
++    snprintf(detail, sizeof(detail), "RGB %.1f dB (worst %d), alpha %.1f dB (worst %d)",
++             color.psnr(), color.worst, alpha.psnr(), alpha.worst);
++    // 8-bit weights: the engine may round a/255 as a/256 or (a + 1)/256.
++    bool pass = color.worst <= 3 && alpha.worst <= 3;
++    report(name, pass, detail);
++    if (!pass) {
++        for (auto& sample : samples) {
++            if (sample[0]) printf("%s\n", sample);
++        }
++    }
++}
++
++// A constant colour into RGBA and into NV12 (through the colour conversion).
++void testFill(Ge2d& ge2d) {
++    const int w = 640, h = 480;
++    const uint8_t rgba[4] = {200, 150, 100, 255};  // red and luma above 127
++    {
++        const char* name = "fill RGBA 640x480";
++        Buffer dst(w * h * 4);
++        cpuAccess(dst.fd, false);
++        bool ok = ge2d.fill(rgbaImage(dst, w, h), rgba[0], rgba[1], rgba[2], rgba[3]);
++        cpuAccess(dst.fd, true);
++        if (!ok) {
++            report(name, false, ge2d.lastError().c_str());
++        } else {
++            long wrong = 0;
++            for (int i = 0; i < w * h; i++) {
++                if (memcmp(dst.data + i * 4, rgba, 3) != 0) wrong++;
++            }
++            const uint8_t* d = dst.data + (h / 2 * w + w / 2) * 4;
++            char detail[128];
++            snprintf(detail, sizeof(detail),
++                     "%ld of %d pixels differ; asked for %d %d %d %d, centre holds %d %d %d %d",
++                     wrong, w * h, rgba[0], rgba[1], rgba[2], rgba[3], d[0], d[1], d[2], d[3]);
++            report(name, wrong == 0, detail);
++        }
++    }
++    {
++        const char* name = "fill NV12 640x480";
++        Buffer dst(w * h * 3 / 2);
++        cpuAccess(dst.fd, false);
++        bool ok = ge2d.fill(nv12Image(dst, w, h), rgba[0], rgba[1], rgba[2], rgba[3]);
++        cpuAccess(dst.fd, true);
++        if (!ok) {
++            report(name, false, ge2d.lastError().c_str());
++        } else {
++            double yuv[3];
++            rgbToYuv(rgba, yuv);
++            Error error;
++            for (int y = 8; y < h; y += 16) {
++                for (int x = 8; x < w; x += 16) {
++                    error.add(yuv[0], dst.data[y * w + x]);
++                    const uint8_t* uv = dst.data + w * h + (y / 2) * w + (x / 2) * 2;
++                    error.add(yuv[1], uv[0]);
++                    error.add(yuv[2], uv[1]);
++                }
++            }
++            const uint8_t* uv = dst.data + w * h + (h / 4) * w + (w / 4) * 2;
++            char detail[128];
++            snprintf(detail, sizeof(detail),
++                     "worst error %d; expected yuv %.0f %.0f %.0f, centre holds %d %d %d",
++                     error.worst, yuv[0], yuv[1], yuv[2], dst.data[h / 2 * w + w / 2], uv[0],
++                     uv[1]);
++            report(name, error.worst <= 3, detail);
++        }
++    }
++}
++
++void benchmarkBlend(Ge2d& ge2d) {
++    const int w = 1920, h = 1080, frames = 50;
++    Buffer src(w * h * 4), dst(w * h * 4);
++    fillBlocks(src, w, h);
++    fillBlocks(dst, w, h);
++    for (int i = 0; i < w * h; i++) src.data[i * 4 + 3] = 128;
++    Ge2dImage from = rgbaImage(src, w, h), to = rgbaImage(dst, w, h);
++    cpuAccess(src.fd, false);
++    cpuAccess(dst.fd, false);
++    double start = 0;
++    bool ok = true;
++    for (int i = 0; ok && i <= frames; i++) {
++        if (i == 1) {
++            struct timespec now;
++            clock_gettime(CLOCK_MONOTONIC, &now);
++            start = now.tv_sec * 1e3 + now.tv_nsec / 1e6;
++        }
++        ok = ge2d.blend(from, to, Ge2dBlend::COVERAGE);
++    }
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    double ms = now.tv_sec * 1e3 + now.tv_nsec / 1e6 - start;
++    cpuAccess(src.fd, true);
++    cpuAccess(dst.fd, true);
++    if (!ok) {
++        printf("blend benchmark failed: %s\n", ge2d.lastError().c_str());
++        return;
++    }
++    printf("RGBA over RGBA 1920x1080: %.1f ms per blend (%.0f per second)\n", ms / frames,
++           frames * 1e3 / ms);
++}
++
++void benchmark(Ge2d& ge2d) {
++    const int w = 1920, h = 1080, frames = 100;
++    Buffer src(w * h * 4), dst(w * h * 3 / 2);
++    fillBlocks(src, w, h);
++    Ge2dImage from = rgbaImage(src, w, h), to = nv12Image(dst, w, h);
++    if (!blit(ge2d, "benchmark", from, to)) return;
++
++    struct timespec start, end;
++    clock_gettime(CLOCK_MONOTONIC, &start);
++    for (int i = 0; i < frames; i++) {
++        if (!blit(ge2d, "benchmark", from, to)) return;
++    }
++    clock_gettime(CLOCK_MONOTONIC, &end);
++    double ms = (end.tv_sec - start.tv_sec) * 1e3 + (end.tv_nsec - start.tv_nsec) / 1e6;
++    printf("RGBA -> NV12 1920x1080: %.1f ms per blit (%.0f per second)\n", ms / frames,
++           frames * 1e3 / ms);
++}
++
++// Scales one random grey pattern into RGBA (the reference) and into NV12, and
++// finds the shift of the NV12 luma against the reference.
++int gCell = getenv("PROBE_CELL") ? atoi(getenv("PROBE_CELL")) : 8;
++
++struct Shift {
++    bool ok = false;
++    int dx = 0, dy = 0;
++    double error = 0;
++};
++
++Shift probeShift(Ge2d& ge2d, int sw, int sh, int dw, int dh, bool print = true) {
++    Buffer src(sw * sh * 4), ref(dw * dh * 4), nv(dw * dh * 3 / 2);
++    uint32_t seed = 12345;
++    for (int y = 0; y < sh; y++) {
++        for (int x = 0; x < sw; x++) {
++            uint32_t h = ((x / gCell) * 2654435761u) ^ ((y / 8) * 40503u) ^ seed;
++            h ^= h >> 13;
++            h *= 0x5bd1e995;
++            h ^= h >> 15;
++            uint8_t v = h & 0xff;
++            uint8_t* p = src.data + (y * sw + x) * 4;
++            p[0] = p[1] = p[2] = v;
++            p[3] = 0xff;
++        }
++    }
++    if (!blit(ge2d, "probe ref", rgbaImage(src, sw, sh), rgbaImage(ref, dw, dh))) return {};
++    if (!blit(ge2d, "probe nv12", rgbaImage(src, sw, sh), nv12Image(nv, dw, dh))) return {};
++
++    if (getenv("PROBE_DUMP")) {
++        char path[128];
++        snprintf(path, sizeof(path), "/data/local/tmp/probe_%dx%d_%dx%d", sw, sh, dw, dh);
++        std::string base = path;
++        FILE* f = fopen((base + ".nv12").c_str(), "wb");
++        fwrite(nv.data, 1, dw * dh * 3 / 2, f);
++        fclose(f);
++        f = fopen((base + ".ref").c_str(), "wb");
++        fwrite(ref.data, 1, dw * dh * 4, f);
++        fclose(f);
++        f = fopen((base + ".src").c_str(), "wb");
++        fwrite(src.data, 1, sw * sh * 4, f);
++        fclose(f);
++    }
++    const int kMax = 24;
++    auto error =[&](int dx, int dy) {
++        double sum = 0;
++        int n = 0;
++        for (int y = kMax; y < dh - kMax; y += 2) {
++            for (int x = kMax; x < dw - kMax; x += 2) {
++                double expect = 16 + ref.data[((y + dy) * dw + x + dx) * 4] * 219.0 / 255;
++                sum += fabs(expect - nv.data[y * dw + x]);
++                n++;
++            }
++        }
++        return sum / n;
++    };
++    int bx = 0, by = 0;
++    double best = error(0, 0), zero = best;
++    for (int dy = -kMax; dy <= kMax; dy++) {
++        for (int dx = -kMax; dx <= kMax; dx++) {
++            double e = error(dx, dy);
++            if (e < best) best = e, bx = dx, by = dy;
++        }
++    }
++    // Chroma of a grey picture is 128; report the worst as a sanity check.
++    int uvWorst = 0;
++    for (int i = dw * dh; i < dw * dh * 3 / 2; i++) uvWorst = std::max(uvWorst, abs(nv.data[i] - 128));
++    if (print) printf("%4dx%-4d -> %4dx%-4d  luma shift dx %+3d dy %+3d  (error %.2f, at 0: %.2f)  "
++           "first row Y: %d %d %d %d, ref %d %d %d %d  last col Y %d ref %d  uv worst %d\n",
++           sw, sh, dw, dh, bx, by, best, zero, nv.data[0], nv.data[1], nv.data[2], nv.data[3],
++           16 + ref.data[0] * 219 / 255, 16 + ref.data[4] * 219 / 255,
++           16 + ref.data[8] * 219 / 255, 16 + ref.data[12] * 219 / 255,
++           nv.data[(dh / 2) * dw + dw - 1], 16 + ref.data[((dh / 2) * dw + dw - 1) * 4] * 219 / 255,
++           uvWorst);
++    Shift shift;
++    shift.ok = true;
++    shift.dx = bx;
++    shift.dy = by;
++    shift.error = best;
++    return shift;
++}
++
++// NV12 source with a different luma in every column, read back as RGBA and as
++// NV12, to check the engine reads 8-bit luma in the right byte order.
++struct Worst {
++    bool ok = false;
++    int a = 0, b = 0, c = 0, d = 0, e = 0;
++};
++
++Worst probeNv12Source(Ge2d& ge2d, bool print = true) {
++    const int w = 640, h = 64;
++    Buffer src(w * h * 3 / 2), rgba(w * h * 4), nv(w * h * 3 / 2);
++    for (int y = 0; y < h; y++)
++        for (int x = 0; x < w; x++) src.data[y * w + x] = 16 + (x * 7 + y * 3) % 220;
++    memset(src.data + w * h, 128, w * h / 2);
++    if (!blit(ge2d, "nv12 src", nv12Image(src, w, h), rgbaImage(rgba, w, h))) return {};
++    if (!blit(ge2d, "nv12 copy", nv12Image(src, w, h), nv12Image(nv, w, h))) return {};
++    int worstRgb = 0, worstNv = 0;
++    for (int y = 0; y < h; y++) {
++        for (int x = 0; x < w; x++) {
++            int luma = src.data[y * w + x];
++            int expect = std::clamp((int)lround((luma - 16) * 255.0 / 219), 0, 255);
++            worstRgb = std::max(worstRgb, abs(rgba.data[(y * w + x) * 4] - expect));
++            worstNv = std::max(worstNv, abs(nv.data[y * w + x] - luma));
++        }
++    }
++    if (print) printf("NV12 source, per-column luma: to RGBA worst %d, to NV12 worst %d; Y row 0: %d %d %d %d "
++           "%d %d %d %d, RGBA R: %d %d %d %d %d %d %d %d\n",
++           worstRgb, worstNv, nv.data[0], nv.data[1], nv.data[2], nv.data[3], nv.data[4],
++           nv.data[5], nv.data[6], nv.data[7], rgba.data[0], rgba.data[4], rgba.data[8],
++           rgba.data[12], rgba.data[16], rgba.data[20], rgba.data[24], rgba.data[28]);
++    return {true, worstRgb, worstNv};
++}
++
++// Chroma byte order: every chroma column has its own U and V.
++Worst probeChroma(Ge2d& ge2d, bool print = true) {
++    const int w = 640, h = 64;
++    Buffer src(w * h * 3 / 2), nv(w * h * 3 / 2), rgba(w * h * 4), back(w * h * 3 / 2);
++    Buffer rows(w * h * 3 / 2);
++    // NV12 -> NV12: chroma copied as is.
++    memset(src.data, 128, w * h);
++    for (int y = 0; y < h / 2; y++) {
++        for (int c = 0; c < w / 2; c++) {
++            src.data[w * h + y * w + c * 2] = 40 + (c * 5) % 180;
++            src.data[w * h + y * w + c * 2 + 1] = 220 - (c * 11) % 180;
++        }
++    }
++    if (!blit(ge2d, "chroma copy", nv12Image(src, w, h), nv12Image(nv, w, h))) return {};
++    int worstCopy = 0;
++    for (int i = w * h; i < w * h * 3 / 2; i++) worstCopy = std::max(worstCopy, abs(nv.data[i] - src.data[i]));
++    // NV12 -> NV12 again with chroma that changes per row instead (vertical phase).
++    for (int y = 0; y < h / 2; y++) {
++        for (int c = 0; c < w / 2; c++) {
++            src.data[w * h + y * w + c * 2] = 40 + (y * 5) % 180;
++            src.data[w * h + y * w + c * 2 + 1] = 220 - (y * 11) % 180;
++        }
++    }
++    if (!blit(ge2d, "chroma rows", nv12Image(src, w, h), nv12Image(rows, w, h))) return {};
++    int worstRows = 0;
++    for (int i = w * h; i < w * h * 3 / 2; i++) worstRows = std::max(worstRows, abs(rows.data[i] - src.data[i]));
++    if (print) printf("chroma: NV12 rows worst %d (U of rows 0-5: %d %d %d %d %d %d)\n", worstRows,
++           rows.data[w * h], rows.data[w * h + w], rows.data[w * h + 2 * w], rows.data[w * h + 3 * w],
++           rows.data[w * h + 4 * w], rows.data[w * h + 5 * w]);
++    // NV12 with per-column chroma -> RGBA: every pixel gets its own pair's chroma.
++    for (int y = 0; y < h / 2; y++) {
++        for (int c = 0; c < w / 2; c++) {
++            src.data[w * h + y * w + c * 2] = 88 + (c * 5) % 80;
++            src.data[w * h + y * w + c * 2 + 1] = 168 - (c * 7) % 80;
++        }
++    }
++    if (!blit(ge2d, "chroma to rgba", nv12Image(src, w, h), rgbaImage(rgba, w, h))) return {};
++    int worstRgba = 0;
++    for (int x = 4; x < w - 4; x++) {
++        const uint8_t* uv = src.data + w * h + 4 * w + (x / 2) * 2;
++        double ref[3];
++        yuvToRgb(128, uv[0], uv[1], ref);
++        const uint8_t* p = rgba.data + (8 * w + x) * 4;
++        for (int i = 0; i < 3; i++) worstRgba = std::max(worstRgba, (int)lround(fabs(p[i] - ref[i])));
++    }
++    if (print) printf("chroma: NV12 -> RGBA worst %d (R of x 4-9: %d %d %d %d %d %d)\n", worstRgba,
++           rgba.data[(8 * w + 4) * 4], rgba.data[(8 * w + 5) * 4], rgba.data[(8 * w + 6) * 4],
++           rgba.data[(8 * w + 7) * 4], rgba.data[(8 * w + 8) * 4], rgba.data[(8 * w + 9) * 4]);
++    // NV12 with per-row chroma -> RGBA: every pixel row gets its own chroma row.
++    for (int y = 0; y < h / 2; y++) {
++        for (int c = 0; c < w / 2; c++) {
++            src.data[w * h + y * w + c * 2] = 88 + (y * 5) % 80;
++            src.data[w * h + y * w + c * 2 + 1] = 168 - (y * 7) % 80;
++        }
++    }
++    if (!blit(ge2d, "chroma rows to rgba", nv12Image(src, w, h), rgbaImage(rgba, w, h))) return {};
++    int worstRgbaRows = 0;
++    for (int y = 2; y < h - 2; y++) {
++        const uint8_t* uv = src.data + w * h + (y / 2) * w;
++        double ref[3];
++        yuvToRgb(128, uv[0], uv[1], ref);
++        const uint8_t* p = rgba.data + (y * w + 100) * 4;
++        for (int i = 0; i < 3; i++) worstRgbaRows = std::max(worstRgbaRows, (int)lround(fabs(p[i] - ref[i])));
++    }
++    if (print) printf("chroma: NV12 rows -> RGBA worst %d (R of y 2-7: %d %d %d %d %d %d)\n", worstRgbaRows,
++           rgba.data[(2 * w + 100) * 4], rgba.data[(3 * w + 100) * 4], rgba.data[(4 * w + 100) * 4],
++           rgba.data[(5 * w + 100) * 4], rgba.data[(6 * w + 100) * 4], rgba.data[(7 * w + 100) * 4]);
++    // RGBA with flat colour pairs -> NV12: chroma of each pair.
++    int worstOut = 0;
++    for (int y = 0; y < h; y++) {
++        for (int x = 0; x < w; x++) {
++            int c = x / 2;
++            uint8_t* p = rgba.data + (y * w + x) * 4;
++            p[0] = (c * 37) & 0xff;
++            p[1] = (c * 59 + 80) & 0xff;
++            p[2] = (c * 97 + 160) & 0xff;
++            p[3] = 0xff;
++        }
++    }
++    if (!blit(ge2d, "chroma out", rgbaImage(rgba, w, h), nv12Image(back, w, h))) return {};
++    for (int c = 2; c < w / 2 - 2; c++) {
++        double yuv[3];
++        rgbToYuv(rgba.data + (8 * w + c * 2) * 4, yuv);
++        const uint8_t* uv = back.data + w * h + 4 * w + c * 2;
++        worstOut = std::max(worstOut, (int)std::max(fabs(uv[0] - yuv[1]), fabs(uv[1] - yuv[2])));
++    }
++    if (print) printf("chroma: NV12 copy worst %d (row 0: %d %d %d %d %d %d %d %d), RGBA -> NV12 worst %d\n",
++           worstCopy, nv.data[w * h], nv.data[w * h + 1], nv.data[w * h + 2], nv.data[w * h + 3],
++           nv.data[w * h + 4], nv.data[w * h + 5], nv.data[w * h + 6], nv.data[w * h + 7], worstOut);
++    return {true, worstCopy, worstOut, worstRows, worstRgba, worstRgbaRows};
++}
++
++// Byte order of the 8-bit luma and 16-bit chroma canvases. Flat blocks cannot
++// see a reversal inside an aligned 8-byte word, so these use a different
++// value in every column.
++void testByteOrder(Ge2d& ge2d) {
++    int savedCell = gCell;
++    gCell = 1;
++    const int sizes[][4] = {{640, 360, 640, 360},
++                            {1280, 720, 640, 360},
++                            {1920, 1080, 864, 480},
++                            {640, 360, 1280, 720}};
++    for (const auto& z : sizes) {
++        char name[64];
++        snprintf(name, sizeof(name), "columns RGBA %dx%d -> NV12 %dx%d", z[0], z[1], z[2], z[3]);
++        Shift shift = probeShift(ge2d, z[0], z[1], z[2], z[3], false);
++        if (!shift.ok) continue;
++        char detail[96];
++        snprintf(detail, sizeof(detail), "Y offset %+d,%+d, mean error %.2f", shift.dx, shift.dy,
++                 shift.error);
++        report(name, shift.dx == 0 && shift.dy == 0 && shift.error < 1, detail);
++    }
++    gCell = savedCell;
++
++    Worst source = probeNv12Source(ge2d, false);
++    if (source.ok) {
++        char detail[96];
++        snprintf(detail, sizeof(detail), "worst %d to RGBA, %d to NV12", source.a, source.b);
++        report("columns NV12 -> RGBA and NV12 (Y)", source.a <= 2 && source.b == 0, detail);
++    }
++    Worst chroma = probeChroma(ge2d, false);
++    if (chroma.ok) {
++        char detail[96];
++        snprintf(detail, sizeof(detail), "worst %d", chroma.b);
++        report("columns RGBA -> NV12 (UV)", chroma.b <= 2, detail);
++        snprintf(detail, sizeof(detail), "worst %d", chroma.a);
++        report("columns NV12 -> NV12 (UV)", chroma.a <= 2, detail);
++        snprintf(detail, sizeof(detail), "worst %d", chroma.c);
++        report("rows NV12 -> NV12 (UV)", chroma.c <= 2, detail);
++        snprintf(detail, sizeof(detail), "worst %d", chroma.d);
++        report("columns NV12 -> RGBA (UV)", chroma.d <= 3, detail);
++        snprintf(detail, sizeof(detail), "worst %d", chroma.e);
++        report("rows NV12 -> RGBA (UV)", chroma.e <= 3, detail);
++    }
++}
++
++int probeMain(int argc, char** argv, Ge2d& ge2d) {
++    probeRgbaFourcc(ge2d);
++    probeNv12Source(ge2d);
++    probeChroma(ge2d);
++    if (argc >= 6) {
++        probeShift(ge2d, atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
++        return 0;
++    }
++    const int sizes[][4] = {
++            {640, 360, 640, 360},  {640, 360, 1280, 720}, {1280, 720, 640, 360},
++            {1280, 720, 640, 720}, {1280, 720, 1280, 360}, {1280, 720, 960, 540},
++            {1280, 720, 800, 720}, {1280, 720, 1088, 720}, {1280, 720, 1248, 720},
++            {1280, 720, 480, 720}, {1280, 720, 320, 720},  {1920, 1080, 1280, 720},
++            {1920, 1080, 864, 480},
++    };
++    for (const auto& s : sizes) probeShift(ge2d, s[0], s[1], s[2], s[3]);
++    return 0;
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++    std::unique_ptr<Ge2d> ge2d = Ge2d::open();
++    if (!ge2d) {
++        fprintf(stderr, "No usable meson-ge2d device\n");
++        return 2;
++    }
++    if (argc >= 2 && !strcmp(argv[1], "probe")) return probeMain(argc, argv, *ge2d);
++
++    probeRgbaFourcc(*ge2d);
++    testCopy(*ge2d);
++    testRgbToNv12(*ge2d);
++    testNv12ToRgb(*ge2d);
++    testGeometry(*ge2d, "rotate 90 RGBA 640x480", Ge2dTransform::ROTATE_90);
++    testGeometry(*ge2d, "rotate 180 RGBA 640x480", Ge2dTransform::ROTATE_180);
++    testGeometry(*ge2d, "rotate 270 RGBA 640x480", Ge2dTransform::ROTATE_270);
++    testGeometry(*ge2d, "flip H RGBA 640x480", Ge2dTransform::FLIP_H);
++    testGeometry(*ge2d, "flip V RGBA 640x480", Ge2dTransform::FLIP_V);
++    testScaleRgba(*ge2d);
++    testScale(*ge2d);
++    testScaleNv12(*ge2d);
++    testByteOrder(*ge2d);
++    testCrop(*ge2d);
++    testNarrow(*ge2d);
++    testScreenStretch(*ge2d, 864);
++    testScreenStretch(*ge2d, 854);
++    testPadded(*ge2d, "NV12 1080 in 1088 rows, full UV", 1088 / 2);
++    testPadded(*ge2d, "NV12 1088 rows, short chroma", 1080 / 2);
++    testStream(*ge2d, 1280, 720);
++    testStream(*ge2d, 1920, 1088);
++    testStream(*ge2d, 640, 480);
++    testBlend(*ge2d, "blend premultiplied RGBA 640x480", Ge2dBlend::PREMULTIPLIED, 255);
++    testBlend(*ge2d, "blend coverage RGBA 640x480", Ge2dBlend::COVERAGE, 255);
++    testBlend(*ge2d, "blend plane alpha 128", Ge2dBlend::COVERAGE, 128);
++    testFill(*ge2d);
++    benchmark(*ge2d);
++    benchmarkBlend(*ge2d);
++    testColdStart(1280, 720);
++    testColdStart(640, 480);
++    testColdStart(1920, 1088);
++
++    printf("%d failure(s), %d known driver fault(s)\n", gFailures, gKnownFailures);
++    return gFailures ? 1 : 0;
++}
+diff --git a/ge2d/tools/wb_test.cpp b/ge2d/tools/wb_test.cpp
+new file mode 100644
+index 0000000..0359217
+--- /dev/null
++++ b/ge2d/tools/wb_test.cpp
+@@ -0,0 +1,616 @@
++// Copyright 2026 The LineageOS Project
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Checks the DRM writeback connector: shows a known picture, captures it in every
++// format and compares the result, then repeats that while GE2D is busy.
++//
++// It needs DRM master, so stop the composer first (stop; stop
++// vendor.hwcomposer-3) and restart it afterwards.
++
++#include <meson_ge2d/Ge2d.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <linux/dma-buf.h>
++#include <linux/dma-heap.h>
++#include <linux/sync_file.h>
++#include <linux/videodev2.h>
++
++#include <atomic>
++#include <memory>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <drm_fourcc.h>
++#include <xf86drm.h>
++#include <xf86drmMode.h>
++
++namespace {
++
++int gFailures = 0;
++
++void report(const char* name, bool pass, const char* detail) {
++    printf("%-40s %s  %s\n", name, pass ? "PASS" : "FAIL", detail);
++    if (!pass) gFailures++;
++}
++
++const char* fourccName(uint32_t fourcc) {
++    static char name[5];
++    for (int i = 0; i < 4; i++) name[i] = (fourcc >> (8 * i)) & 0xff;
++    return name;
++}
++
++// Property ids of one KMS object, by name.
++struct Props {
++    uint32_t object = 0;
++    std::vector<std::pair<std::string, uint32_t>> ids;
++    std::vector<std::pair<std::string, uint64_t>> values;
++
++    Props(int fd, uint32_t id, uint32_t type) : object(id) {
++        drmModeObjectProperties* props = drmModeObjectGetProperties(fd, id, type);
++        if (!props) return;
++        for (uint32_t i = 0; i < props->count_props; i++) {
++            drmModePropertyRes* prop = drmModeGetProperty(fd, props->props[i]);
++            if (!prop) continue;
++            ids.emplace_back(prop->name, prop->prop_id);
++            values.emplace_back(prop->name, props->prop_values[i]);
++            drmModeFreeProperty(prop);
++        }
++        drmModeFreeObjectProperties(props);
++    }
++    uint32_t id(const char* name) const {
++        for (auto& entry : ids) {
++            if (entry.first == name) return entry.second;
++        }
++        return 0;
++    }
++    uint64_t value(const char* name) const {
++        for (auto& entry : values) {
++            if (entry.first == name) return entry.second;
++        }
++        return 0;
++    }
++    // Adds the property to |request|; a missing one fails the commit visibly.
++    void set(drmModeAtomicReq* request, const char* name, uint64_t value) const {
++        uint32_t property = id(name);
++        if (!property) {
++            fprintf(stderr, "object %u has no %s property\n", object, name);
++            exit(2);
++        }
++        drmModeAtomicAddProperty(request, object, property, value);
++    }
++};
++
++bool hasAlpha(uint32_t fourcc) {
++    return fourcc == DRM_FORMAT_ARGB8888 || fourcc == DRM_FORMAT_ABGR8888;
++}
++
++// Byte position of red in a pixel; green is always 1, blue the other end.
++int redByte(uint32_t fourcc) {
++    return (fourcc == DRM_FORMAT_XBGR8888 || fourcc == DRM_FORMAT_ABGR8888) ? 0 : 2;
++}
++
++// A dumb buffer with a framebuffer on it.
++struct Frame {
++    int fd;
++    uint32_t fourcc;
++    uint32_t width, height;
++    uint32_t handle = 0, fb = 0, pitch = 0;
++    uint64_t size = 0;
++    uint8_t* data = nullptr;
++
++    Frame(int drm, uint32_t w, uint32_t h, uint32_t format)
++          : fd(drm), fourcc(format), width(w), height(h) {
++        struct drm_mode_create_dumb create = {};
++        create.width = w;
++        create.height = h;
++        create.bpp = 32;
++        if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &create) < 0) {
++            perror("DRM_IOCTL_MODE_CREATE_DUMB");
++            exit(2);
++        }
++        handle = create.handle;
++        pitch = create.pitch;
++        size = create.size;
++
++        uint32_t handles[4] = {handle}, pitches[4] = {pitch}, offsets[4] = {};
++        if (drmModeAddFB2(fd, w, h, format, handles, pitches, offsets, &fb, 0) < 0) {
++            fprintf(stderr, "drmModeAddFB2 %s: %s\n", fourccName(format), strerror(errno));
++            exit(2);
++        }
++        struct drm_mode_map_dumb map = {};
++        map.handle = handle;
++        if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &map) < 0) {
++            perror("DRM_IOCTL_MODE_MAP_DUMB");
++            exit(2);
++        }
++        data = static_cast<uint8_t*>(
++                mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, map.offset));
++        if (data == MAP_FAILED) {
++            perror("mmap dumb buffer");
++            exit(2);
++        }
++    }
++    ~Frame() {
++        munmap(data, size);
++        drmModeRmFB(fd, fb);
++        struct drm_mode_destroy_dumb destroy = {};
++        destroy.handle = handle;
++        drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
++    }
++};
++
++// Colour of the test picture at (x, y): every pixel differs from its
++// neighbours, and |phase| changes the whole picture.
++void pictureColor(int x, int y, int phase, uint8_t rgb[3]) {
++    rgb[0] = (x + phase * 16) & 0xff;
++    rgb[1] = (y + phase * 40) & 0xff;
++    rgb[2] = ((x >> 8) | ((y >> 8) << 4)) ^ (phase * 0x11);
++}
++
++void drawPicture(Frame& frame, int phase) {
++    const int red = redByte(frame.fourcc);
++    for (uint32_t y = 0; y < frame.height; y++) {
++        uint8_t* row = frame.data + static_cast<size_t>(y) * frame.pitch;
++        for (uint32_t x = 0; x < frame.width; x++) {
++            uint8_t rgb[3];
++            pictureColor(x, y, phase, rgb);
++            row[x * 4 + red] = rgb[0];
++            row[x * 4 + 1] = rgb[1];
++            row[x * 4 + 2 - red] = rgb[2];
++            // Not opaque, to see that a capture does not copy it.
++            row[x * 4 + 3] = 0x40;
++        }
++    }
++}
++
++struct Mismatch {
++    long pixels = 0;
++    long alphas = 0;  // alpha bytes that are not 0xff, alpha formats only
++    char first[96] = "";
++};
++
++Mismatch comparePicture(const Frame& frame, int phase) {
++    Mismatch result;
++    const int red = redByte(frame.fourcc);
++    for (uint32_t y = 0; y < frame.height; y++) {
++        const uint8_t* row = frame.data + static_cast<size_t>(y) * frame.pitch;
++        for (uint32_t x = 0; x < frame.width; x++) {
++            uint8_t rgb[3];
++            pictureColor(x, y, phase, rgb);
++            const uint8_t* pixel = row + x * 4;
++            if (pixel[red] != rgb[0] || pixel[1] != rgb[1] || pixel[2 - red] != rgb[2]) {
++                if (!result.pixels) {
++                    snprintf(result.first, sizeof(result.first),
++                             "first at (%u,%u): rgb %d %d %d, expected %d %d %d", x, y, pixel[red],
++                             pixel[1], pixel[2 - red], rgb[0], rgb[1], rgb[2]);
++                }
++                result.pixels++;
++            }
++            if (hasAlpha(frame.fourcc) && pixel[3] != 0xff) result.alphas++;
++        }
++    }
++    return result;
++}
++
++struct Display {
++    int fd = -1;
++    uint32_t crtc = 0;
++    uint32_t connector = 0;
++    uint32_t writeback = 0;
++    uint32_t plane = 0;
++    std::vector<uint32_t> otherPlanes;  // on the same CRTC, switched off
++    drmModeModeInfo mode = {};
++    uint32_t modeBlob = 0;
++    std::vector<uint32_t> formats;
++};
++
++bool isPrimary(int fd, uint32_t plane) {
++    return Props(fd, plane, DRM_MODE_OBJECT_PLANE).value("type") == DRM_PLANE_TYPE_PRIMARY;
++}
++
++// CRTCs (as a bit mask of indices) a connector's encoders can drive.
++uint32_t possibleCrtcs(int fd, const drmModeConnector* connector) {
++    uint32_t mask = 0;
++    for (int i = 0; i < connector->count_encoders; i++) {
++        drmModeEncoder* encoder = drmModeGetEncoder(fd, connector->encoders[i]);
++        if (!encoder) continue;
++        mask |= encoder->possible_crtcs;
++        drmModeFreeEncoder(encoder);
++    }
++    return mask;
++}
++
++bool findDisplay(Display* display) {
++    for (int card = 0; card < 4 && display->fd < 0; card++) {
++        std::string path = "/dev/dri/card" + std::to_string(card);
++        int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
++        if (fd < 0) continue;
++        if (drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) ||
++            drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1) ||
++            drmSetClientCap(fd, DRM_CLIENT_CAP_WRITEBACK_CONNECTORS, 1)) {
++            close(fd);
++            continue;
++        }
++        display->fd = fd;
++    }
++    if (display->fd < 0) {
++        fprintf(stderr, "No DRM device with atomic and writeback support\n");
++        return false;
++    }
++    const int fd = display->fd;
++    if (drmSetMaster(fd) < 0) {
++        fprintf(stderr,
++                "Not DRM master (%s). Stop the composer first:\n"
++                "  stop; stop vendor.hwcomposer-3\n",
++                strerror(errno));
++        return false;
++    }
++
++    drmModeRes* resources = drmModeGetResources(fd);
++    if (!resources) {
++        perror("drmModeGetResources");
++        return false;
++    }
++
++    uint32_t writebackCrtcs = 0;
++    for (int i = 0; i < resources->count_connectors; i++) {
++        drmModeConnector* connector = drmModeGetConnector(fd, resources->connectors[i]);
++        if (!connector) continue;
++        if (connector->connector_type == DRM_MODE_CONNECTOR_WRITEBACK && !display->writeback) {
++            display->writeback = connector->connector_id;
++            writebackCrtcs = possibleCrtcs(fd, connector);
++        }
++        drmModeFreeConnector(connector);
++    }
++    if (!display->writeback) {
++        fprintf(stderr, "No writeback connector\n");
++        return false;
++    }
++
++    // A connected display on a CRTC the writeback connector can clone,
++    // preferring the one that is already lit there.
++    int crtcIndex = -1;
++    for (int pass = 0; pass < 2 && crtcIndex < 0; pass++) {
++        for (int i = 0; i < resources->count_connectors && crtcIndex < 0; i++) {
++            drmModeConnector* connector = drmModeGetConnector(fd, resources->connectors[i]);
++            if (!connector) continue;
++            if (connector->connector_type != DRM_MODE_CONNECTOR_WRITEBACK &&
++                connector->connection == DRM_MODE_CONNECTED && connector->count_modes > 0) {
++                uint32_t usable = possibleCrtcs(fd, connector) & writebackCrtcs;
++                uint32_t current = 0;
++                if (connector->encoder_id) {
++                    drmModeEncoder* encoder = drmModeGetEncoder(fd, connector->encoder_id);
++                    if (encoder) {
++                        current = encoder->crtc_id;
++                        drmModeFreeEncoder(encoder);
++                    }
++                }
++                for (int c = 0; c < resources->count_crtcs && crtcIndex < 0; c++) {
++                    if (!(usable & (1u << c))) continue;
++                    if (pass == 0 && resources->crtcs[c] != current) continue;
++                    crtcIndex = c;
++                    display->crtc = resources->crtcs[c];
++                    display->connector = connector->connector_id;
++                    display->mode = connector->modes[0];
++                    for (int m = 0; m < connector->count_modes; m++) {
++                        if (connector->modes[m].type & DRM_MODE_TYPE_PREFERRED) {
++                            display->mode = connector->modes[m];
++                            break;
++                        }
++                    }
++                }
++            }
++            drmModeFreeConnector(connector);
++        }
++    }
++    drmModeFreeResources(resources);
++    if (crtcIndex < 0) {
++        fprintf(stderr, "No connected display on a CRTC the writeback connector can use "
++                        "(CRTC mask 0x%x)\n",
++                writebackCrtcs);
++        return false;
++    }
++
++    drmModePlaneRes* planes = drmModeGetPlaneResources(fd);
++    for (uint32_t i = 0; planes && i < planes->count_planes; i++) {
++        drmModePlane* plane = drmModeGetPlane(fd, planes->planes[i]);
++        if (!plane) continue;
++        if (plane->possible_crtcs & (1u << crtcIndex)) {
++            if (!display->plane && isPrimary(fd, plane->plane_id)) {
++                display->plane = plane->plane_id;
++            } else if (plane->crtc_id == display->crtc || plane->possible_crtcs == (1u << crtcIndex)) {
++                display->otherPlanes.push_back(plane->plane_id);
++            }
++        }
++        drmModeFreePlane(plane);
++    }
++    drmModeFreePlaneResources(planes);
++    if (!display->plane) {
++        fprintf(stderr, "No primary plane for CRTC %u\n", display->crtc);
++        return false;
++    }
++
++    Props writeback(fd, display->writeback, DRM_MODE_OBJECT_CONNECTOR);
++    drmModePropertyBlobRes* blob =
++            drmModeGetPropertyBlob(fd, writeback.value("WRITEBACK_PIXEL_FORMATS"));
++    if (blob) {
++        const uint32_t* formats = static_cast<const uint32_t*>(blob->data);
++        for (uint32_t i = 0; i < blob->length / 4; i++) display->formats.push_back(formats[i]);
++        drmModeFreePropertyBlob(blob);
++    }
++
++    if (drmModeCreatePropertyBlob(fd, &display->mode, sizeof(display->mode), &display->modeBlob)) {
++        perror("drmModeCreatePropertyBlob");
++        return false;
++    }
++
++    printf("CRTC %u, connector %u, mode %s %ux%u@%u, primary plane %u, writeback connector %u\n",
++           display->crtc, display->connector, display->mode.name, display->mode.hdisplay,
++           display->mode.vdisplay, display->mode.vrefresh, display->plane, display->writeback);
++    printf("Writeback formats:");
++    for (uint32_t format : display->formats) printf(" %s", fourccName(format));
++    printf("\n");
++    return true;
++}
++
++// Shows |source| on the primary plane and captures the frame into |target|.
++// Returns 0, or the errno of the step named in |what|.
++int capture(const Display& display, const Frame& source, const Frame& target, const char** what) {
++    const int fd = display.fd;
++    Props connector(fd, display.connector, DRM_MODE_OBJECT_CONNECTOR);
++    Props writeback(fd, display.writeback, DRM_MODE_OBJECT_CONNECTOR);
++    Props crtc(fd, display.crtc, DRM_MODE_OBJECT_CRTC);
++    Props plane(fd, display.plane, DRM_MODE_OBJECT_PLANE);
++
++    int32_t fence = -1;
++    drmModeAtomicReq* request = drmModeAtomicAlloc();
++    connector.set(request, "CRTC_ID", display.crtc);
++    crtc.set(request, "MODE_ID", display.modeBlob);
++    crtc.set(request, "ACTIVE", 1);
++    plane.set(request, "FB_ID", source.fb);
++    plane.set(request, "CRTC_ID", display.crtc);
++    plane.set(request, "SRC_X", 0);
++    plane.set(request, "SRC_Y", 0);
++    plane.set(request, "SRC_W", static_cast<uint64_t>(source.width) << 16);
++    plane.set(request, "SRC_H", static_cast<uint64_t>(source.height) << 16);
++    plane.set(request, "CRTC_X", 0);
++    plane.set(request, "CRTC_Y", 0);
++    plane.set(request, "CRTC_W", display.mode.hdisplay);
++    plane.set(request, "CRTC_H", display.mode.vdisplay);
++    for (uint32_t other : display.otherPlanes) {
++        Props props(fd, other, DRM_MODE_OBJECT_PLANE);
++        props.set(request, "FB_ID", 0);
++        props.set(request, "CRTC_ID", 0);
++    }
++    writeback.set(request, "CRTC_ID", display.crtc);
++    writeback.set(request, "WRITEBACK_FB_ID", target.fb);
++    writeback.set(request, "WRITEBACK_OUT_FENCE_PTR", reinterpret_cast<uintptr_t>(&fence));
++
++    int ret = drmModeAtomicCommit(fd, request, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
++    drmModeAtomicFree(request);
++    if (ret < 0) {
++        *what = "atomic commit";
++        return errno ? errno : EIO;
++    }
++    if (fence < 0) {
++        *what = "no out-fence returned";
++        return EIO;
++    }
++
++    // The driver captures after the next vsync has latched the plane.
++    struct pollfd pfd = {};
++    pfd.fd = fence;
++    pfd.events = POLLIN;
++    int result = 0;
++    if (poll(&pfd, 1, 3000) <= 0) {
++        *what = "out-fence never signalled";
++        result = ETIMEDOUT;
++    } else {
++        struct sync_file_info info = {};
++        if (ioctl(fence, SYNC_IOC_FILE_INFO, &info) < 0) {
++            *what = "SYNC_IOC_FILE_INFO";
++            result = errno;
++        } else if (info.status != 1) {
++            // The fence carries the driver's error only as "not ok".
++            *what = "capture failed in the driver (see dmesg)";
++            result = EIO;
++        }
++    }
++    close(fence);
++    return result;
++}
++
++void testFormats(const Display& display) {
++    const uint32_t sources[] = {DRM_FORMAT_XRGB8888, DRM_FORMAT_ABGR8888};
++    int phase = 0;
++    for (uint32_t sourceFormat : sources) {
++        Frame source(display.fd, display.mode.hdisplay, display.mode.vdisplay, sourceFormat);
++        for (uint32_t targetFormat : display.formats) {
++            // fourccName() returns one static buffer, so copy the first name.
++            const std::string sourceName = fourccName(sourceFormat);
++            char name[64];
++            snprintf(name, sizeof(name), "capture %s plane into %s", sourceName.c_str(),
++                     fourccName(targetFormat));
++
++            Frame target(display.fd, display.mode.hdisplay, display.mode.vdisplay, targetFormat);
++            memset(target.data, 0x5a, target.size);
++            drawPicture(source, ++phase);
++
++            const char* what = "";
++            int error = capture(display, source, target, &what);
++            char detail[192];
++            if (error) {
++                snprintf(detail, sizeof(detail), "%s: %s", what, strerror(error));
++                report(name, false, detail);
++                continue;
++            }
++            Mismatch mismatch = comparePicture(target, phase);
++            snprintf(detail, sizeof(detail), "%ld of %u pixels differ%s%s", mismatch.pixels,
++                     target.width * target.height, mismatch.pixels ? "; " : "", mismatch.first);
++            if (hasAlpha(targetFormat)) {
++                snprintf(detail + strlen(detail), sizeof(detail) - strlen(detail),
++                         "; %ld alpha bytes not 0xff", mismatch.alphas);
++            }
++            report(name, mismatch.pixels == 0 && mismatch.alphas == 0, detail);
++        }
++    }
++}
++
++// A CMA DMA-buf, as the encoder's input and output buffers are.
++struct HeapBuffer {
++    int fd = -1;
++    uint8_t* data = nullptr;
++    size_t size = 0;
++
++    explicit HeapBuffer(size_t bytes) : size(bytes) {
++        int heap = open("/dev/dma_heap/linux,cma", O_RDONLY | O_CLOEXEC);
++        struct dma_heap_allocation_data alloc = {};
++        alloc.len = bytes;
++        alloc.fd_flags = O_RDWR | O_CLOEXEC;
++        if (heap < 0 || ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &alloc) < 0) {
++            perror("/dev/dma_heap/linux,cma");
++            exit(2);
++        }
++        close(heap);
++        fd = alloc.fd;
++        data = static_cast<uint8_t*>(mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
++        if (data == MAP_FAILED) {
++            perror("mmap");
++            exit(2);
++        }
++    }
++    ~HeapBuffer() {
++        munmap(data, size);
++        close(fd);
++    }
++    void sync(uint64_t flags) {
++        struct dma_buf_sync sync = {};
++        sync.flags = flags;
++        ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
++    }
++};
++
++// Captures while another thread converts RGBA to NV12 on the same engine
++// without a pause. Both users must get a complete, correct result every time.
++void testWhileConverting(const Display& display) {
++    const char* name = "captures during GE2D conversions";
++    const int w = 1280, h = 720;
++    HeapBuffer rgba(w * h * 4), nv12(w * h * 3 / 2);
++    rgba.sync(DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW);
++    // One flat colour: BT.601 limited-range luma of (200, 100, 50) is 122.
++    for (int i = 0; i < w * h; i++) {
++        rgba.data[i * 4 + 0] = 200;
++        rgba.data[i * 4 + 1] = 100;
++        rgba.data[i * 4 + 2] = 50;
++        rgba.data[i * 4 + 3] = 255;
++    }
++    rgba.sync(DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW);
++
++    std::atomic<bool> stop{false};
++    std::atomic<int> blits{0}, failedBlits{0}, wrongBlits{0};
++    std::string blitError;
++    std::thread converter([&] {
++        std::unique_ptr<meson::Ge2d> ge2d = meson::Ge2d::open();
++        if (!ge2d) {
++            failedBlits = 1;
++            blitError = "no meson-ge2d device";
++            return;
++        }
++        meson::Ge2dImage from, to;
++        from.fd = rgba.fd;
++        from.fourcc = meson::kGe2dFourccRgba8888;
++        from.width = w;
++        from.height = h;
++        from.stride = w * 4;
++        to.fd = nv12.fd;
++        to.fourcc = V4L2_PIX_FMT_NV12;
++        to.width = w;
++        to.height = h;
++        to.stride = w;
++        while (!stop) {
++            // A wrong luma here means the blit was reported done before it
++            // ran: poison the output first.
++            nv12.sync(DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW);
++            memset(nv12.data, 0, w * h);
++            nv12.sync(DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW);
++            if (!ge2d->blit(from, to)) {
++                if (failedBlits++ == 0) blitError = ge2d->lastError();
++                continue;
++            }
++            blits++;
++            nv12.sync(DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
++            bool wrong = false;
++            for (int y = 8; y < h && !wrong; y += 16) {
++                for (int x = 8; x < w; x += 16) {
++                    if (abs(nv12.data[y * w + x] - 122) > 3) {
++                        wrong = true;
++                        break;
++                    }
++                }
++            }
++            nv12.sync(DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
++            if (wrong) wrongBlits++;
++        }
++    });
++
++    const int captures = 60;
++    int failedCaptures = 0, wrongCaptures = 0;
++    char firstError[128] = "";
++    {
++        Frame source(display.fd, display.mode.hdisplay, display.mode.vdisplay,
++                     DRM_FORMAT_XRGB8888);
++        Frame target(display.fd, display.mode.hdisplay, display.mode.vdisplay,
++                     DRM_FORMAT_XRGB8888);
++        for (int i = 0; i < captures; i++) {
++            drawPicture(source, i);
++            memset(target.data, 0x5a, target.size);
++            const char* what = "";
++            int error = capture(display, source, target, &what);
++            if (error) {
++                if (failedCaptures++ == 0) {
++                    snprintf(firstError, sizeof(firstError), "; first capture error: %s: %s", what,
++                             strerror(error));
++                }
++            } else if (comparePicture(target, i).pixels) {
++                wrongCaptures++;
++            }
++        }
++    }
++    stop = true;
++    converter.join();
++
++    char detail[320];
++    snprintf(detail, sizeof(detail),
++             "%d captures: %d failed, %d wrong; %d conversions: %d failed, %d wrong%s%s%s",
++             captures, failedCaptures, wrongCaptures, blits.load(), failedBlits.load(),
++             wrongBlits.load(), firstError, blitError.empty() ? "" : "; first conversion error: ",
++             blitError.c_str());
++    report(name,
++           !failedCaptures && !wrongCaptures && !failedBlits && !wrongBlits && blits > 0, detail);
++}
++
++}  // namespace
++
++int main() {
++    Display display;
++    if (!findDisplay(&display)) return 2;
++
++    testFormats(display);
++    testWhileConverting(display);
++
++    printf("%d failure(s)\n", gFailures);
++    printf("The screen keeps the test picture until the composer is restarted:\n"
++           "  start vendor.hwcomposer-3; start\n");
++    return gFailures ? 1 : 0;
++}
+--- a/components/EncodeComponent.cpp
++++ b/components/EncodeComponent.cpp
+@@ -58,6 +54,16 @@
+                                                                 VideoPixelFormat* format) {
+     ALOGV("%s()", __func__);
+ 
++    // RGBA rendered by SurfaceFlinger or GLES has no CPU access and can't be mapped. It is
++    // converted by hardware (GE2D), which only needs the stride.
++    uint32_t unmappedStride = 0;
++    if (FormatConverter::isUnmappedRgb(block, &unmappedStride)) {
++        *format = VideoPixelFormat::ARGB;
++        std::vector<VideoFramePlane> rgbPlanes;
++        rgbPlanes.push_back({unmappedStride, 0, 0});
++        return rgbPlanes;
++    }
++
+     // Get the C2PlanarLayout from the graphics block. The C2GraphicView returned by block.map()
+     // needs to be released before calling getGraphicBlockInfo(), or the lockYCbCr() call will block
+     // Indefinitely.

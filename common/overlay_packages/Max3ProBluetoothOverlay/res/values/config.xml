@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- Deliver BLE scan results (controllers) without location being on. -->
+    <bool name="strict_location_check">false</bool>
+    <!-- Reconnect to a phone's Bluetooth tethering (PAN) automatically. -->
+    <bool name="config_bluetooth_pan_enable_autoconnect">true</bool>
+    <!-- If true, device requests audio focus and start avrcp updates on source start or play -->
+    <bool name="a2dp_sink_automatically_request_audio_focus">true</bool>
+</resources>

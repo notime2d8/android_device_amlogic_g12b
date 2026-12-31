@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- First-boot settings for the RGB10 Max 3 Pro (handheld defaults from the
+     Rockchip handheld tree) -->
+<resources>
+    <!-- Screen off after 10 minutes idle; no lock screen -->
+    <integer name="def_screen_off_timeout">600000</integer>
+    <bool name="def_lockscreen_disabled">true</bool>
+    <bool name="def_dim_screen">false</bool>
+    <integer name="def_screen_brightness">160</integer>
+    <bool name="def_accelerometer_rotation">false</bool>
+
+    <!-- Hardware buttons count as a keyboard; still show the on-screen IME -->
+    <bool name="def_show_ime_with_hard_keyboard">true</bool>
+
+    <!-- Location off; no window/transition/animator animations (as on the Rockchip handhelds) -->
+    <integer name="def_location_mode">0</integer>
+    <fraction name="def_window_animation_scale">0%</fraction>
+    <fraction name="def_window_transition_scale">0%</fraction>
+    <fraction name="def_animator_duration_scale">0%</fraction>
+
+    <!-- Games go full screen constantly: skip the "swipe to exit" prompt -->
+    <string name="def_immersive_mode_confirmations" translatable="false">confirmed</string>
+
+    <bool name="def_install_non_market_apps">true</bool>
+    <bool name="def_haptic_feedback">false</bool>
+    <bool name="def_bluetooth_on">false</bool>
+    <bool name="def_netstats_enabled">false</bool>
+    <string name="def_airplane_mode_radios">bluetooth,wifi</string>
+    <string name="airplane_mode_toggleable_radios">bluetooth,wifi</string>
+
+    <!-- From the Rockchip handheld trees (HandheldSettingsProviderOverlay) -->
+    <!-- Keep retrying DHCP instead of giving up (USB Wi-Fi dongles are slow to come up) -->
+    <integer name="def_max_dhcp_retries">0</integer>
+    <!-- Wireless display (Miracast) on, for casting to a TV without HDMI -->
+    <bool name="def_wifi_display_on">true</bool>
+</resources>

@@ -1,0 +1,62 @@
+#
+# Key character map for the built-in gamepad. The fallbacks let the
+# buttons drive the Android UI when an app does not handle them itself.
+#
+
+type SPECIAL_FUNCTION
+
+key BUTTON_A {
+    base:                               fallback DPAD_CENTER
+}
+
+key BUTTON_B {
+    base:                               fallback BACK
+}
+
+key BUTTON_X {
+    base:                               fallback MENU
+}
+
+key BUTTON_Y {
+    base:                               fallback TAB
+}
+
+key BUTTON_L1 {
+    base:                               none
+}
+
+key BUTTON_R1 {
+    base:                               none
+}
+
+key BUTTON_L2 {
+    base:                               none
+}
+
+key BUTTON_R2 {
+    base:                               none
+}
+
+key BUTTON_THUMBL {
+    base:                               fallback DPAD_CENTER
+}
+
+key BUTTON_THUMBR {
+    base:                               none
+}
+
+key BUTTON_START {
+    base:                               fallback BUTTON_MODE
+}
+
+key BUTTON_SELECT {
+    base:                               fallback MENU
+}
+
+key BUTTON_MODE {
+    base:                               fallback HOME
+}
+
+key BUTTON_C {
+    base:                               fallback APP_SWITCH
+}

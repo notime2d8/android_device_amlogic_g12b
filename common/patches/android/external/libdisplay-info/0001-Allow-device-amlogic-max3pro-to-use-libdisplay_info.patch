@@ -1,0 +1,14 @@
+# Project: external/libdisplay-info
+# Group: required
+# Label: Lets the max3pro composer (hal/hwc3) link libdisplay_info. Needed to build.
+#
+--- a/Android.bp
++++ b/Android.bp
+@@ -53,6 +53,7 @@
+         ":__subpackages__",
+         "//external/drm_hwcomposer:__subpackages__",
+         "//device/amlogic/yukawa/hal/gralloc",
++        "//device/amlogic/common:__subpackages__",
+         "//device/linaro:__subpackages__",
+         "//vendor:__subpackages__",
+     ],

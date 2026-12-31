@@ -1,0 +1,125 @@
+# Vendor properties for the G12B handhelds
+
+# ---- Bluetooth (USB dongles): gaming profiles only ----
+bluetooth.device.class_of_device=90,2,12
+bluetooth.profile.a2dp.source.enabled=true
+bluetooth.profile.avrcp.target.enabled=true
+bluetooth.profile.gatt.enabled=true
+bluetooth.profile.hid.host.enabled=true
+bluetooth.profile.pan.panu.enabled=true
+bluetooth.profile.bas.client.enabled=true
+bluetooth.profile.asha.central.enabled=false
+bluetooth.profile.hfp.ag.enabled=false
+bluetooth.profile.map.server.enabled=false
+bluetooth.profile.opp.enabled=false
+bluetooth.profile.pan.nap.enabled=false
+bluetooth.profile.pbap.server.enabled=false
+bluetooth.profile.sap.server.enabled=false
+bluetooth.profile.mcp.server.enabled=false
+bluetooth.profile.bap.broadcast.assist.enabled=false
+bluetooth.profile.bap.unicast.client.enabled=false
+bluetooth.profile.ccp.server.enabled=false
+bluetooth.profile.hap.client.enabled=false
+bluetooth.profile.csip.set_coordinator.enabled=false
+bluetooth.profile.vcp.controller.enabled=false
+bluetooth.core.gap.le.privacy.enabled=false
+persist.bluetooth.a2dp_offload.disabled=true
+ro.bluetooth.a2dp_offload.supported=false
+
+# ---- Wi-Fi (USB dongle) ----
+wifi.interface=wlan0
+wifi.supplicant_scan_interval=15
+# Wi-Fi country code is androidboot.wificountrycode=US on the kernel command line
+
+# ---- No telephony ----
+ro.boot.noril=true
+ro.carrier=wifi-only
+ro.config.enable.remotecontrol=false
+
+# ---- System ----
+ro.oem_unlock_supported=1
+ro.config.media_vol_default=13
+ro.config.media_vol_steps=20
+# adb only: with mtp,adb there is no adb until system_server has started
+persist.sys.usb.config=adb
+persist.traced.enable=false
+ro.statsd.enable=false
+ro.llk.enable=false
+
+# ---- SurfaceFlinger ----
+# The panel is SDR/sRGB
+ro.surface_flinger.has_wide_color_display=false
+ro.surface_flinger.has_HDR_display=false
+ro.surface_flinger.max_frame_buffer_acquired_buffers=3
+ro.surface_flinger.use_context_priority=true
+ro.surface_flinger.vsync_event_phase_offset_ns=2000000
+ro.surface_flinger.vsync_sf_event_phase_offset_ns=6000000
+ro.surface_flinger.force_hwc_copy_for_virtual_displays=true
+ro.surface_flinger.max_virtual_display_dimension=0
+service.sf.prime_shader_cache=0
+debug.sf.hw=1
+
+# ---- HWUI / graphics ----
+# Scaled RGB + OSD2 flickers during launcher focus transitions.
+# Keep RGB scaling on the GPU; video (NV12/YUV) still uses VD1 scaling.
+vendor.hwc.drm.scale_rgb_with_gpu=true
+# HDMI uses VIU1 (overlay planes, scaler, 10 bpc) while plugged in, and the panel
+# moves to VIU2. Needs meson_drm.flexible_viu.
+vendor.hwc.drm.external_on_first_crtc=true
+debug.hwui.use_buffer_age=true
+debug.hwui.use_partial_updates=true
+debug.hwui.skia_atrace_enabled=false
+ro.gfx.angle.supported=true
+ro.hardware.egl=mali
+ro.opengles.version=196610
+
+# ---- Audio ----
+# Single RK817 playback PCM: keep AAudio off MMAP so the normal mixer can
+# always open it.
+aaudio.mmap_policy=1
+aaudio.mmap_exclusive_policy=1
+ro.audio.monitorOrientation=false
+
+# ---- Display ----
+ro.surface_flinger.naturalorientation=landscape
+persist.sys.sf.color_saturation=1.0
+
+# ---- Memory: tuned for the fixed 2 GB of LPDDR4 ----
+# Not Android Go (ro.config.low_ram), which turns off split screen and makes games
+# use their low-memory paths.
+#
+# zram: 75% of RAM, zstd, with writeback to /data (Handheld Settings > RAM
+# extension, configs/zram/)
+ro.zram.mark_idle_delay_mins=60
+ro.zram.first_wb_delay_mins=180
+ro.zram.periodic_wb_delay_hours=24
+#
+# lmkd: kill cached apps early, so the game in front keeps its RAM
+ro.lmk.use_minfree_levels=false
+ro.lmk.low=1001
+ro.lmk.medium=800
+ro.lmk.critical=0
+ro.lmk.critical_upgrade=true
+ro.lmk.upgrade_pressure=40
+ro.lmk.downgrade_pressure=60
+ro.lmk.kill_heaviest_task=true
+ro.lmk.kill_timeout_ms=100
+ro.lmk.psi_partial_stall_ms=100
+ro.lmk.psi_complete_stall_ms=700
+ro.lmk.thrashing_limit=30
+ro.lmk.thrashing_limit_decay=50
+ro.lmk.swap_util_max=90
+ro.lmk.swap_free_low_percentage=10
+#
+# Fewer apps started together in the background after boot (default 8 on
+# low-RAM devices, 20+ otherwise)
+ro.config.max_starting_bg=8
+#
+# dex2oat with less memory, so background installs don't push the game out
+dalvik.vm.dex2oat-Xmx=256m
+dalvik.vm.dex2oat-threads=4
+dalvik.vm.boot-dex2oat-threads=6
+
+# Keep the boot log writers (init.g12b.rc, /cache/bootlog) running after
+# boot; 0 stops them at sys.boot_completed.
+persist.sys.max3pro.keep_bootlog=0

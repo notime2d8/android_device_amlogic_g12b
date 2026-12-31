@@ -1,0 +1,13 @@
+# U-Boot for the RGB10 Max 3 Pro: the versions ROCKNIX ships for S922X
+# (projects/ROCKNIX/devices/S922X/packages/{u-boot,amlogic-boot-fip}),
+# checked against ROCKNIX/distribution cefc14339a4a (2026-10-31).
+# Read by fetch-u-boot.sh.
+
+UBOOT_URL=https://github.com/u-boot/u-boot
+UBOOT_VERSION=v2026.10
+
+FIP_URL=https://github.com/LibreELEC/amlogic-boot-fip
+FIP_COMMIT=e96b6a694380ff07d5a9e4be644ffe254bd18512
+FIP_BOARD=odroid-go-ultra
+
+UBOOT_DEFCONFIG=max3pro_android_defconfig

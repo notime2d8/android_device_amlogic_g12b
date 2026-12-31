@@ -1,0 +1,5 @@
+type cec_device, dev_type;
+
+
+
+type led_device, dev_type;

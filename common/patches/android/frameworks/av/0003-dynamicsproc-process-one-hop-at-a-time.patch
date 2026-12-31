@@ -1,0 +1,112 @@
+# Project: frameworks/av
+# Group: default
+# DynamicsProcessing: feed the FFT stage one hop at a time, so the channel
+# FIFOs stay bounded with large buffers. The leading silence is worked out for
+# the whole call before any output is drained.
+#
+diff --git a/media/libeffects/dynamicsproc/dsp/DPFrequency.cpp b/media/libeffects/dynamicsproc/dsp/DPFrequency.cpp
+index 900bd62..080bf39 100644
+--- a/media/libeffects/dynamicsproc/dsp/DPFrequency.cpp
++++ b/media/libeffects/dynamicsproc/dsp/DPFrequency.cpp
+@@ -375,55 +375,52 @@ void DPFrequency::updateParameters(ChannelBuffer &cb, int channelIndex) {
+ }
+ 
+ size_t DPFrequency::processSamples(const float *in, float *out, size_t samples) {
+-       const float *pIn = in;
+-       float *pOut = out;
+-
+-       int channelCount = mChannelBuffers.size();
+-       if (channelCount < 1) {
+-           ALOGW("warning: no Channels ready for processing");
+-           return 0;
+-       }
+-
+-       //**Check if parameters have changed and update
+-       for (int ch = 0; ch < channelCount; ch++) {
+-           updateParameters(mChannelBuffers[ch], ch);
+-       }
+-
+-       //**separate into channels
+-       for (size_t k = 0; k < samples; k += channelCount) {
+-           for (int ch = 0; ch < channelCount; ch++) {
+-               mChannelBuffers[ch].cBInput.write(*pIn++);
+-           }
+-       }
+-
+-       //**process all channelBuffers
+-       processChannelBuffers(mChannelBuffers);
+-
+-       //** estimate how much data is available in ALL channels
+-       size_t available = mChannelBuffers[0].cBOutput.availableToRead();
+-       for (int ch = 1; ch < channelCount; ch++) {
+-           available = std::min(available, mChannelBuffers[ch].cBOutput.availableToRead());
+-       }
+-
+-       //** make sure to output just what the buffer can handle
+-       if (available > samples/channelCount) {
+-           available = samples/channelCount;
+-       }
+-
+-       //**Prepend zeroes if necessary
+-       size_t fill = samples - (channelCount * available);
+-       for (size_t k = 0; k < fill; k++) {
+-           *pOut++ = 0;
+-       }
+-
+-       //**interleave channels
+-       for (size_t k = 0; k < available; k++) {
+-           for (int ch = 0; ch < channelCount; ch++) {
+-               *pOut++ = mChannelBuffers[ch].cBOutput.read();
+-           }
+-       }
+-
+-       return samples;
++    const size_t channelCount = mChannelBuffers.size();
++    if (channelCount == 0) {
++        ALOGW("warning: no Channels ready for processing");
++        return 0;
++    }
++
++    for (size_t ch = 0; ch < channelCount; ++ch) {
++        updateParameters(mChannelBuffers[ch], ch);
++    }
++
++    const size_t frames = samples / channelCount;
++    const size_t hopFrames = mBlockSize - mOverlapSize;
++    const auto& firstChannel = mChannelBuffers.front();
++    // Determine the leading silence for the whole call before draining any chunks.
++    // Each channel advances by the same number of frames per hop.
++    const size_t newOutputFrames =
++            (firstChannel.cBInput.availableToRead() + frames) / hopFrames * hopFrames;
++    const size_t outputFrames = firstChannel.cBOutput.availableToRead() + newOutputFrames;
++    size_t silenceFrames = frames - std::min(frames, outputFrames);
++
++    // Process one hop at a time to bound FIFO occupancy. Read each chunk
++    // before writing its output so the legacy in-place path remains safe.
++    for (size_t remaining = frames; remaining > 0;) {
++        const size_t chunkFrames = std::min(remaining, hopFrames);
++        for (size_t frame = 0; frame < chunkFrames; ++frame) {
++            for (auto& channel : mChannelBuffers) {
++                channel.cBInput.write(*in++);
++            }
++        }
++
++        processChannelBuffers(mChannelBuffers);
++
++        const size_t silentFrames = std::min(silenceFrames, chunkFrames);
++        std::fill_n(out, silentFrames * channelCount, 0.0f);
++        out += silentFrames * channelCount;
++        silenceFrames -= silentFrames;
++        for (size_t frame = silentFrames; frame < chunkFrames; ++frame) {
++            for (auto& channel : mChannelBuffers) {
++                *out++ = channel.cBOutput.read();
++            }
++        }
++        remaining -= chunkFrames;
++    }
++
++    std::fill_n(out, samples % channelCount, 0.0f);
++    return samples;
+ }
+ 
+ size_t DPFrequency::processChannelBuffers(CBufferVector &channelBuffers) {

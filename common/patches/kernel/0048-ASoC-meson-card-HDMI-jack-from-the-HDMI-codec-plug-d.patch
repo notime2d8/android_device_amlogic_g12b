@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Max 3 Pro device tree <max3pro@localhost>
+Date: Fri, 6 Nov 2026 18:08:06 +0000
+Subject: [PATCH 42/46] ASoC: meson: card: HDMI jack from the HDMI codec plug
+ detection
+
+---
+ sound/soc/meson/meson-card-utils.c | 41 ++++++++++++++++++++++++++++++
+ sound/soc/meson/meson-card.h       |  4 +++
+ 2 files changed, 45 insertions(+)
+
+diff --git a/sound/soc/meson/meson-card-utils.c b/sound/soc/meson/meson-card-utils.c
+index 8617a4661..ee3f56a4f 100644
+--- a/sound/soc/meson/meson-card-utils.c
++++ b/sound/soc/meson/meson-card-utils.c
+@@ -5,6 +5,8 @@
+ 
+ #include <linux/module.h>
+ #include <linux/of_platform.h>
++#include <sound/hdmi-codec.h>
++#include <sound/jack.h>
+ #include <sound/soc.h>
+ 
+ #include "meson-card.h"
+@@ -253,6 +255,44 @@ static void meson_card_clean_references(struct meson_card *priv)
+ 	kfree(priv->link_data);
+ }
+ 
++/*
++ * Expose an "HDMI Jack" control driven by the HDMI codec plug detection, the
++ * mainline counterpart of the Amlogic BSP "hdmi_audio" switch, so audio
++ * servers (PipeWire/PulseAudio/UCM) can move playback between the internal
++ * speaker and the TV when HDMI is plugged or unplugged.
++ */
++static int meson_card_late_probe(struct snd_soc_card *card)
++{
++	struct meson_card *priv = snd_soc_card_get_drvdata(card);
++	struct snd_soc_component *component;
++	int ret;
++
++	for_each_card_components(card, component) {
++		if (!component->name ||
++		    !strstr(component->name, HDMI_CODEC_DRV_NAME))
++			continue;
++
++		ret = snd_soc_card_jack_new(card, "HDMI Jack", SND_JACK_LINEOUT,
++					    &priv->hdmi_jack);
++		if (ret) {
++			dev_err(card->dev, "failed to create HDMI jack: %d\n", ret);
++			return ret;
++		}
++
++		ret = snd_soc_component_set_jack(component, &priv->hdmi_jack,
++						 NULL);
++		if (ret && ret != -ENOTSUPP) {
++			dev_err(card->dev, "failed to set HDMI jack: %d\n", ret);
++			return ret;
++		}
++
++		/* A single HDMI output on these SoCs */
++		break;
++	}
++
++	return 0;
++}
++
+ int meson_card_probe(struct platform_device *pdev)
+ {
+ 	const struct meson_card_match_data *data;
+@@ -276,6 +316,7 @@ int meson_card_probe(struct platform_device *pdev)
+ 	priv->card.owner = THIS_MODULE;
+ 	priv->card.dev = dev;
+ 	priv->card.driver_name = dev->driver->name;
++	priv->card.late_probe = meson_card_late_probe;
+ 	priv->match_data = data;
+ 
+ 	ret = snd_soc_of_parse_card_name(&priv->card, "model");
+diff --git a/sound/soc/meson/meson-card.h b/sound/soc/meson/meson-card.h
+index a0d693e4f..46e19e9d0 100644
+--- a/sound/soc/meson/meson-card.h
++++ b/sound/soc/meson/meson-card.h
+@@ -7,6 +7,8 @@
+ #ifndef _MESON_SND_CARD_H
+ #define _MESON_SND_CARD_H
+ 
++#include <sound/soc.h>
++
+ struct device_node;
+ struct platform_device;
+ 
+@@ -26,6 +28,8 @@ struct meson_card {
+ 	const struct meson_card_match_data *match_data;
+ 	struct snd_soc_card card;
+ 	void **link_data;
++	/* reports HDMI sink plug/unplug, lets userspace move audio to HDMI */
++	struct snd_soc_jack hdmi_jack;
+ };
+ 
+ unsigned int meson_card_parse_daifmt(struct device_node *node,

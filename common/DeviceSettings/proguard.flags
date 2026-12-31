@@ -1,0 +1,17 @@
+-keepclasseswithmembers class * {
+    public <init>(android.content.Context, android.util.AttributeSet);
+}
+
+# Preference sub-pages are created by class name (android:fragment in res/xml).
+-keep public class org.lineageos.settings.device.StatusOverlaySettings {
+    public <init>();
+}
+
+# Settings search reads this provider by name from the manifest.
+-keep public class org.lineageos.settings.device.DeviceSettingsSearchIndexablesProvider {
+    public <init>();
+}
+
+-keep public class org.lineageos.settings.device.HdmiSettings {
+    public <init>();
+}

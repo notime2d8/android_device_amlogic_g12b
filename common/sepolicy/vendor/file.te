@@ -1,0 +1,17 @@
+type mediadrm_vendor_data_file, file_type, data_file_type;
+
+# /data
+type nanohub_lock_file, file_type, data_file_type;
+type sensor_vendor_data_file, file_type, data_file_type, mlstrustedobject;
+
+# /sys
+type sysfs_nanoapp_cmd, sysfs_type, fs_type;
+
+# /vendor/firmware
+type vendor_firmware_file, vendor_file_type, file_type;
+
+# ---- handheld ----
+# meson_drm.hdmi_color_format / hdmi_output_format: the HDMI colour encoding
+# picked in Handheld Settings (written by init.g12b.handheld.rc) and the
+# one the kernel is sending
+type sysfs_max3pro_hdmi_format, sysfs_type, fs_type;

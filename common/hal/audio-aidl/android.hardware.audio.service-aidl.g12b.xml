@@ -1,0 +1,8 @@
+<manifest version="1.0" type="device">
+    <!-- USB headsets and DACs (the APEX fragment leaves this module out) -->
+    <hal format="aidl">
+        <name>android.hardware.audio.core</name>
+        <version>4</version>
+        <fqname>IModule/usb</fqname>
+    </hal>
+</manifest>

@@ -1,0 +1,57 @@
+diff --git a/drivers/video/logo/Kconfig b/drivers/video/logo/Kconfig
+index ce6bb75..fa05eaf 100644
+--- a/drivers/video/logo/Kconfig
++++ b/drivers/video/logo/Kconfig
+@@ -30,6 +30,13 @@ config LOGO_LINUX_CLUT224
+ 	bool "Standard 224-color Linux logo"
+ 	default y
+ 
++config LOGO_MAX3PRO_CLUT224
++	bool "Powkiddy RGB10 Max 3 Pro boot logo (224 colors)"
++	help
++	  The boot logo of the Max 3 Pro, shown when the display driver
++	  starts (logo_max3pro_clut224.ppm). Takes precedence over the other
++	  224-color logos.
++
+ config LOGO_DEC_CLUT224
+ 	bool "224-color Digital Equipment Corporation Linux logo"
+ 	depends on MACH_DECSTATION || ALPHA
+diff --git a/drivers/video/logo/Makefile b/drivers/video/logo/Makefile
+index 895c60b..84a0010 100644
+--- a/drivers/video/logo/Makefile
++++ b/drivers/video/logo/Makefile
+@@ -5,6 +5,7 @@ obj-$(CONFIG_LOGO)			+= logo.o
+ obj-$(CONFIG_LOGO_LINUX_MONO)		+= logo_linux_mono.o
+ obj-$(CONFIG_LOGO_LINUX_VGA16)		+= logo_linux_vga16.o
+ obj-$(CONFIG_LOGO_LINUX_CLUT224)	+= logo_linux_clut224.o
++obj-$(CONFIG_LOGO_MAX3PRO_CLUT224)	+= logo_max3pro_clut224.o
+ obj-$(CONFIG_LOGO_DEC_CLUT224)		+= logo_dec_clut224.o
+ obj-$(CONFIG_LOGO_MAC_CLUT224)		+= logo_mac_clut224.o
+ obj-$(CONFIG_LOGO_PARISC_CLUT224)	+= logo_parisc_clut224.o
+diff --git a/drivers/video/logo/logo.c b/drivers/video/logo/logo.c
+index 141f15a..d82b812 100644
+--- a/drivers/video/logo/logo.c
++++ b/drivers/video/logo/logo.c
+@@ -99,6 +99,10 @@ const struct linux_logo * __ref fb_find_logo(int depth)
+ #ifdef CONFIG_LOGO_SUPERH_CLUT224
+ 		/* SuperH Linux logo */
+ 		logo = &logo_superh_clut224;
++#endif
++#ifdef CONFIG_LOGO_MAX3PRO_CLUT224
++		/* Powkiddy RGB10 Max 3 Pro logo */
++		logo = &logo_max3pro_clut224;
+ #endif
+ 	}
+ 	return logo;
+diff --git a/include/linux/linux_logo.h b/include/linux/linux_logo.h
+index e37699b..ba2cc17 100644
+--- a/include/linux/linux_logo.h
++++ b/include/linux/linux_logo.h
+@@ -33,6 +33,7 @@ struct linux_logo {
+ extern const struct linux_logo logo_linux_mono;
+ extern const struct linux_logo logo_linux_vga16;
+ extern const struct linux_logo logo_linux_clut224;
++extern const struct linux_logo logo_max3pro_clut224;
+ extern const struct linux_logo logo_dec_clut224;
+ extern const struct linux_logo logo_mac_clut224;
+ extern const struct linux_logo logo_parisc_clut224;

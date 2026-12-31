@@ -1,0 +1,37 @@
+# Project: frameworks/base
+# Group: handheld
+# Label: Apps that request REQUEST_INSTALL_PACKAGES may install APKs without the per-app "Install unknown apps" switch (pairs with Settings 0002, which hides that switch).
+# Source: losrock patches (Miyoo Flip, from GammaOS), rebased onto los17
+#
+diff --git a/core/java/android/app/AppOpsManager.java b/core/java/android/app/AppOpsManager.java
+index dfdd8b0..91ac696 100644
+--- a/core/java/android/app/AppOpsManager.java
++++ b/core/java/android/app/AppOpsManager.java
+@@ -3293,7 +3293,13 @@ public class AppOpsManager {
+         new AppOpInfo.Builder(OP_REQUEST_INSTALL_PACKAGES, OPSTR_REQUEST_INSTALL_PACKAGES,
+                 "REQUEST_INSTALL_PACKAGES", AppOpsManager.MODE_ERRORED)
+             .setSwitchCode(OP_REQUEST_INSTALL_PACKAGES)
+-            .setPermission(Manifest.permission.REQUEST_INSTALL_PACKAGES).build(),
++            .setPermission(Manifest.permission.REQUEST_INSTALL_PACKAGES)
++            // losrock (from GammaOS): allow installing from unknown sources by default for every
++            // app that declares REQUEST_INSTALL_PACKAGES, so file managers and app stores can
++            // install APKs without the per-app "Install unknown apps" toggle (unreachable on
++            // touchless handhelds). getPackageTrustedToInstallApps maps MODE_ALLOWED ->
++            // USER_TRUSTED, so canRequestPackageInstalls returns true with no prompt.
++            .setDefaultMode(AppOpsManager.MODE_ALLOWED).build(),
+         new AppOpInfo.Builder(OP_PICTURE_IN_PICTURE, OPSTR_PICTURE_IN_PICTURE, "PICTURE_IN_PICTURE")
+             .setSwitchCode(OP_PICTURE_IN_PICTURE).setDefaultMode(AppOpsManager.MODE_ALLOWED)
+             .build(),
+diff --git a/packages/PackageInstaller/src/com/android/packageinstaller/PackageInstallerActivity.java b/packages/PackageInstaller/src/com/android/packageinstaller/PackageInstallerActivity.java
+index 06132db..f864952 100644
+--- a/packages/PackageInstaller/src/com/android/packageinstaller/PackageInstallerActivity.java
++++ b/packages/PackageInstaller/src/com/android/packageinstaller/PackageInstallerActivity.java
+@@ -385,6 +385,8 @@ public class PackageInstallerActivity extends Activity {
+         }
+         setFinishOnTouchOutside(true);
+ 
++        mAllowUnknownSources = true;
++
+         mPm = getPackageManager();
+         mAppOpsManager = (AppOpsManager) getSystemService(Context.APP_OPS_SERVICE);
+         mInstaller = mPm.getPackageInstaller();

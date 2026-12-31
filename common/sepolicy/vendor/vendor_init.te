@@ -1,0 +1,14 @@
+allow vendor_init vendor_file:system { module_load };
+allow vendor_init self:capability { sys_module };
+allow vendor_init kernel:system module_request;
+set_prop(vendor_init, vendor_max3pro_codec_prop)
+set_prop(vendor_init, vendor_max3pro_graphics_prop)
+# GOOGLE(aosp/1496143): default_prop is readable only from coredomain
+#allow vendor_init default_prop:file read;
+
+# ---- handheld ----
+# init.g12b.handheld.rc expands the Handheld Settings values
+# (persist.sys.max3pro.*) and records the zram writeback size
+get_prop(vendor_init, max3pro_handheld_prop)
+get_prop(vendor_init, vendor_max3pro_prop)
+set_prop(vendor_init, vendor_max3pro_prop)

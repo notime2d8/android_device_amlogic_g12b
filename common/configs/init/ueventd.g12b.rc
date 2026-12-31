@@ -1,0 +1,28 @@
+modalias_handling enabled
+
+subsystem usbmisc
+    devname uevent_devname
+
+# GPU (Mali kbase blob) and buffers
+/dev/mali0                0666   system     graphics
+/dev/dma_heap/linux,cma   0666   system     graphics
+/dev/dma_heap/system      0666   system     graphics
+/dev/graphics/fb0         0666   system     graphics
+
+# joyMouse creates the stick pointer through uinput
+/dev/uinput               0660   uhid       uhid
+
+/dev/bus/usb/*/*          0660   system     system
+
+# USB cameras/capture dongles
+/dev/video*               0660   media      camera
+
+# Backlight (lights HAL runs as system)
+/sys/devices/platform/backlight/backlight/*   brightness           0664 system system
+# Battery charge limit (vendor.lineage.health runs as system)
+# ueventd's "*" does not cross "/", so the path is spelled out; only the
+# MFD cell number (rk818-charger.N.auto) is a wildcard.
+/sys/devices/platform/soc/ff800000.bus/ff805000.i2c/i2c-0/0-001c/rk818-charger.*/power_supply/battery   charge_behaviour   0664 system system
+
+# Linux HDMI CEC adapters, used by the HDMI AIDL services
+/dev/cec*                 0660   system     system

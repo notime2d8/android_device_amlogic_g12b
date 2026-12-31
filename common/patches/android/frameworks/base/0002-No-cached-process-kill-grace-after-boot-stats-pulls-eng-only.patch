@@ -1,0 +1,45 @@
+# Project: frameworks/base
+# Group: perf
+# Label: Cached processes can be killed right after boot (AOSP waits 10 min; frees RAM on 2 GB), StatsPullAtomService pulls only on eng builds (losrock)
+# Source: losrock patches (Miyoo Flip), trimmed to the parts that fit the Max 3 Pro
+# Files:
+#   services/core/java/com/android/server/am/ActivityManagerConstants.java
+#   services/core/java/com/android/server/stats/pull/StatsPullAtomService.java
+#
+diff --git a/services/core/java/com/android/server/am/ActivityManagerConstants.java b/services/core/java/com/android/server/am/ActivityManagerConstants.java
+index e639fd49a..85bf34839 100644
+--- a/services/core/java/com/android/server/am/ActivityManagerConstants.java
++++ b/services/core/java/com/android/server/am/ActivityManagerConstants.java
+@@ -916,7 +916,7 @@ final class ActivityManagerConstants extends ContentObserver {
+ 
+     /** @see #mNoKillCachedProcessesPostBootCompletedDurationMillis */
+     private static final long
+-            DEFAULT_NO_KILL_CACHED_PROCESSES_POST_BOOT_COMPLETED_DURATION_MILLIS = 600_000;
++            DEFAULT_NO_KILL_CACHED_PROCESSES_POST_BOOT_COMPLETED_DURATION_MILLIS = 0;
+ 
+     /**
+      * If true, do not kill excessive cached processes proactively, until user-0 is unlocked.
+diff --git a/services/core/java/com/android/server/stats/pull/StatsPullAtomService.java b/services/core/java/com/android/server/stats/pull/StatsPullAtomService.java
+index d200f6962..fdede652f 100644
+--- a/services/core/java/com/android/server/stats/pull/StatsPullAtomService.java
++++ b/services/core/java/com/android/server/stats/pull/StatsPullAtomService.java
+@@ -2696,6 +2696,9 @@ public class StatsPullAtomService extends SystemService {
+     }
+ 
+     private void registerProcessDmabufMemory() {
++        if (!Build.IS_ENG) {
++            return;
++        }
+         int tagId = FrameworkStatsLog.PROCESS_DMABUF_MEMORY;
+         mStatsManager.setPullAtomCallback(
+                 tagId,
+@@ -2706,6 +2709,9 @@ public class StatsPullAtomService extends SystemService {
+     }
+ 
+     int pullProcessDmabufMemory(int atomTag, List<StatsEvent> pulledData) {
++        if (!Build.IS_ENG) {
++            return StatsManager.PULL_SKIP;
++        }
+         KernelAllocationStats.ProcessDmabuf[] procBufs =
+                 KernelAllocationStats.getDmabufAllocations();
+ 

@@ -1,0 +1,89 @@
+From 22fd8948ede847de7bf5abdaaa17dd39b5c56036 Mon Sep 17 00:00:00 2001
+From: max3pro <max3pro@localhost>
+Date: Fri, 6 Nov 2026 03:39:49 +0000
+Subject: [PATCH 2/5] mali: G52 (tGOx) erratum KRAKEHW_2348, from r56p0
+
+Arm's r56p0 driver adds hardware issue KRAKEHW_2348 to every tGOx
+(Mali-G52) revision and sets SHADER_CONFIG.SC_DISABLE_CRC_AFBC_COMPRESSED
+for it. r51p0 doesn't know the issue yet.
+---
+ .../gpu/arm/midgard/backend/gpu/mali_kbase_pm_driver.c | 10 ++++++++++
+ .../midgard/hw_access/mali_kbase_hw_access_regmap.h    |  1 +
+ drivers/gpu/arm/midgard/mali_kbase_hwconfig_issues.h   |  7 ++++---
+ 3 files changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_driver.c b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_driver.c
+index 1390d96..5db5dce 100644
+--- a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_driver.c
++++ b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_pm_driver.c
+@@ -3173,6 +3173,16 @@ static int kbase_set_sc_quirks(struct kbase_device *kbdev)
+ 	if (kbase_hw_has_feature(kbdev, KBASE_HW_FEATURE_TLS_HASHING))
+ 		hw_quirks_sc |= SC_TLS_HASH_ENABLE;
+ 
++	/* Apply required bits */
++	if (kbase_hw_has_issue(kbdev, KBASE_HW_ISSUE_KRAKEHW_2348)) {
++		if (!(hw_quirks_sc & SC_DISABLE_CRC_AFBC_COMPRESSED))
++			dev_warn(
++				kbdev->dev,
++				"SC_DISABLE_CRC_AFBC_COMPRESSED not set in SHADER_CONFIG dt entry. Overriding, since this GPU requires it.\n");
++
++		hw_quirks_sc |= SC_DISABLE_CRC_AFBC_COMPRESSED;
++	}
++
+ 	kbdev->hw_quirks_sc = hw_quirks_sc;
+ 
+ 	return 0;
+diff --git a/drivers/gpu/arm/midgard/hw_access/mali_kbase_hw_access_regmap.h b/drivers/gpu/arm/midgard/hw_access/mali_kbase_hw_access_regmap.h
+index 134a628..0985c05 100644
+--- a/drivers/gpu/arm/midgard/hw_access/mali_kbase_hw_access_regmap.h
++++ b/drivers/gpu/arm/midgard/hw_access/mali_kbase_hw_access_regmap.h
+@@ -296,6 +296,7 @@
+ /* End THREAD_* registers */
+ 
+ /* SHADER_CONFIG register */
++#define SC_DISABLE_CRC_AFBC_COMPRESSED (1ul << 1)
+ #define SC_LS_ALLOW_ATTR_TYPES (1ul << 16)
+ #define SC_TLS_HASH_ENABLE (1ul << 17)
+ #define SC_LS_ATTR_CHECK_DISABLE (1ul << 18)
+diff --git a/drivers/gpu/arm/midgard/mali_kbase_hwconfig_issues.h b/drivers/gpu/arm/midgard/mali_kbase_hwconfig_issues.h
+index 063d2bf..58bb52e 100644
+--- a/drivers/gpu/arm/midgard/mali_kbase_hwconfig_issues.h
++++ b/drivers/gpu/arm/midgard/mali_kbase_hwconfig_issues.h
+@@ -71,6 +71,7 @@ enum base_hw_issue {
+ 	KBASE_HW_ISSUE_KRAKEHW_2269,
+ 	KBASE_HW_ISSUE_TURSEHW_2934,
+ 	KBASE_HW_ISSUE_KRAKEHW_2321,
++	KBASE_HW_ISSUE_KRAKEHW_2348,
+ 	KBASE_HW_ISSUE_END
+ };
+ 
+@@ -228,7 +229,7 @@ __maybe_unused static const enum base_hw_issue base_hw_issues_tGOx_r0p0[] = {
+ 	KBASE_HW_ISSUE_TNOX_1194,    KBASE_HW_ISSUE_TTRX_921,
+ 	KBASE_HW_ISSUE_GPU2017_1336, KBASE_HW_ISSUE_TTRX_3464,
+ 	KBASE_HW_ISSUE_TITANHW_2710, KBASE_HW_ISSUE_GPU2022PRO_148,
+-	KBASE_HW_ISSUE_TITANHW_2938, KBASE_HW_ISSUE_KRAKEHW_2321,
++	KBASE_HW_ISSUE_TITANHW_2938, KBASE_HW_ISSUE_KRAKEHW_2321, KBASE_HW_ISSUE_KRAKEHW_2348,
+ 	KBASE_HW_ISSUE_END
+ };
+ 
+@@ -238,7 +239,7 @@ __maybe_unused static const enum base_hw_issue base_hw_issues_tGOx_r1p0[] = {
+ 	KBASE_HW_ISSUE_TGOX_R1_1234, KBASE_HW_ISSUE_TTRX_921,
+ 	KBASE_HW_ISSUE_GPU2017_1336, KBASE_HW_ISSUE_TTRX_3464,
+ 	KBASE_HW_ISSUE_TITANHW_2710, KBASE_HW_ISSUE_GPU2022PRO_148,
+-	KBASE_HW_ISSUE_TITANHW_2938, KBASE_HW_ISSUE_KRAKEHW_2321,
++	KBASE_HW_ISSUE_TITANHW_2938, KBASE_HW_ISSUE_KRAKEHW_2321, KBASE_HW_ISSUE_KRAKEHW_2348,
+ 	KBASE_HW_ISSUE_END
+ };
+ 
+@@ -247,7 +248,7 @@ __maybe_unused static const enum base_hw_issue base_hw_issues_model_tGOx[] = {
+ 	KBASE_HW_ISSUE_TMIX_8133,    KBASE_HW_ISSUE_TSIX_1116,
+ 	KBASE_HW_ISSUE_TSIX_2033,    KBASE_HW_ISSUE_TTRX_3464,
+ 	KBASE_HW_ISSUE_TITANHW_2710, KBASE_HW_ISSUE_GPU2022PRO_148,
+-	KBASE_HW_ISSUE_TITANHW_2938, KBASE_HW_ISSUE_KRAKEHW_2321,
++	KBASE_HW_ISSUE_TITANHW_2938, KBASE_HW_ISSUE_KRAKEHW_2321, KBASE_HW_ISSUE_KRAKEHW_2348,
+ 	KBASE_HW_ISSUE_END
+ };
+ 
+-- 
+2.43.0
+

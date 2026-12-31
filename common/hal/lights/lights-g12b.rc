@@ -1,0 +1,5 @@
+service vendor.light-g12b /vendor/bin/hw/android.hardware.light-service.g12b
+    class hal
+    user system
+    group system
+    shutdown critical

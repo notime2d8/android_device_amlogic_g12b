@@ -1,0 +1,2 @@
+# Handheld Settings (org.lineageos.settings.device) runs as system_app
+set_prop(system_app, max3pro_handheld_prop)

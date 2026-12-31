@@ -1,0 +1,243 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] media: amlogic: wave420l: make the HEVC encoder work with Android
+
+- Add S_SELECTION (always the full picture) and S_PARM (frame rate, also while encoding).
+  Android gives up on the encoder without them.
+- Allow GOP_SIZE 0, meaning only the first picture is a key frame. It was raised to 1, so
+  every picture was one.
+- Remember FORCE_KEY_FRAME until the next frame. It is a button and always read as 0.
+- Serialize the stop command with encode completion, so the last buffer is marked LAST.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/drivers/media/platform/amlogic/wave420l/wave420l-enc.c b/drivers/media/platform/amlogic/wave420l/wave420l-enc.c
+index 5d9481cf4..4fed1b706 100644
+--- a/drivers/media/platform/amlogic/wave420l/wave420l-enc.c
++++ b/drivers/media/platform/amlogic/wave420l/wave420l-enc.c
+@@ -433,6 +433,92 @@ static int wave420l_s_fmt_cap(struct file *file, void *priv,
+ 	return 0;
+ }
+ 
++/*
++ * The encoder codes the whole OUTPUT picture (the size is a multiple of 8 and
++ * no conformance window is programmed), so the crop rectangle is always the
++ * full picture.  Clients such as Android's v4l2_codec2 refuse to start an
++ * encoder that has no selection API at all.
++ */
++static int wave420l_g_selection(struct file *file, void *priv,
++				struct v4l2_selection *s)
++{
++	struct wave420l_instance *inst = v4l2_fh_to_inst(file);
++
++	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT &&
++	    s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
++		return -EINVAL;
++
++	switch (s->target) {
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		s->r.left = 0;
++		s->r.top = 0;
++		s->r.width = inst->src_fmt.width;
++		s->r.height = inst->src_fmt.height;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int wave420l_s_selection(struct file *file, void *priv,
++				struct v4l2_selection *s)
++{
++	if (s->target != V4L2_SEL_TGT_CROP)
++		return -EINVAL;
++
++	/* Adjust any request to the only rectangle there is. */
++	return wave420l_g_selection(file, priv, s);
++}
++
++/*
++ * Frame rate as V4L2 timeperframe on the OUTPUT queue. Android gives up on the
++ * encoder without it. Before the first frame it goes into the sequence setup,
++ * later it is a FRAME_RATE parameter change.
++ */
++static void wave420l_fill_parm(struct wave420l_instance *inst,
++			       struct v4l2_streamparm *parm)
++{
++	memset(&parm->parm.output, 0, sizeof(parm->parm.output));
++	parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
++	parm->parm.output.timeperframe.numerator = 1;
++	parm->parm.output.timeperframe.denominator =
++		inst->frame_rate ? inst->frame_rate : WAVE420L_DEFAULT_FRAMERATE;
++}
++
++static int wave420l_g_parm(struct file *file, void *priv,
++			   struct v4l2_streamparm *parm)
++{
++	struct wave420l_instance *inst = v4l2_fh_to_inst(file);
++
++	if (!V4L2_TYPE_IS_OUTPUT(parm->type))
++		return -EINVAL;
++	wave420l_fill_parm(inst, parm);
++	return 0;
++}
++
++static int wave420l_s_parm(struct file *file, void *priv,
++			   struct v4l2_streamparm *parm)
++{
++	struct wave420l_instance *inst = v4l2_fh_to_inst(file);
++	struct v4l2_fract *tf = &parm->parm.output.timeperframe;
++	u32 fps = WAVE420L_DEFAULT_FRAMERATE;
++
++	if (!V4L2_TYPE_IS_OUTPUT(parm->type))
++		return -EINVAL;
++
++	if (tf->numerator && tf->denominator)
++		fps = clamp_t(u32, DIV_ROUND_CLOSEST(tf->denominator,
++						     tf->numerator), 1, 240);
++	if (fps != inst->frame_rate) {
++		inst->frame_rate = fps;
++		inst->params_changed |= W4_ENC_FRAME_RATE_CHANGE;
++	}
++	wave420l_fill_parm(inst, parm);
++	return 0;
++}
++
+ static bool wave420l_is_valid_fmt(u32 fourcc)
+ {
+ 	int i;
+@@ -476,7 +562,14 @@ static int wave420l_encoder_cmd(struct file *file, void *priv,
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * STOP snapshots the last queued source buffer. Keep completion
++	 * from removing it before the mem2mem core sets the drain state.
++	 * The firmware flush below can wait for the IRQ thread.
++	 */
++	mutex_lock(&inst->drain_lock);
+ 	ret = v4l2_m2m_ioctl_encoder_cmd(file, &inst->fh, cmd);
++	mutex_unlock(&inst->drain_lock);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -539,6 +632,10 @@ static const struct v4l2_ioctl_ops wave420l_ioctl_ops = {
+ 	.vidioc_s_fmt_vid_cap_mplane	= wave420l_s_fmt_cap,
+ 
+ 	.vidioc_enum_framesizes		= wave420l_enum_framesizes,
++	.vidioc_g_selection		= wave420l_g_selection,
++	.vidioc_g_parm			= wave420l_g_parm,
++	.vidioc_s_parm			= wave420l_s_parm,
++	.vidioc_s_selection		= wave420l_s_selection,
+ 
+ 	.vidioc_reqbufs			= v4l2_m2m_ioctl_reqbufs,
+ 	.vidioc_querybuf		= v4l2_m2m_ioctl_querybuf,
+@@ -951,6 +1048,7 @@ void wave420l_enc_irq_complete(struct wave420l_instance *inst)
+ 	u32 enc_bs_size, pic_type, used_src_idx;
+ 	int ret;
+ 
++	mutex_lock(&inst->drain_lock);
+ 	src_buf = v4l2_m2m_src_buf_remove(inst->fh.m2m_ctx);
+ 	dst_buf = v4l2_m2m_dst_buf_remove(inst->fh.m2m_ctx);
+ 
+@@ -962,10 +1060,9 @@ void wave420l_enc_irq_complete(struct wave420l_instance *inst)
+ 		    dst_buf != inst->pending_dst_buf)) {
+ 		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
+ 		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_ERROR);
+-		v4l2_m2m_job_finish(dev->m2m_dev, inst->fh.m2m_ctx);
+ 		inst->pending_src_buf = NULL;
+ 		inst->pending_dst_buf = NULL;
+-		return;
++		goto finish;
+ 	}
+ 	inst->pending_src_buf = NULL;
+ 	inst->pending_dst_buf = NULL;
+@@ -1051,6 +1148,8 @@ void wave420l_enc_irq_complete(struct wave420l_instance *inst)
+ 	inst->sequence++;
+ 	inst->state = WAVE420L_STATE_INIT_SEQ;
+ 
++finish:
++	mutex_unlock(&inst->drain_lock);
+ 	v4l2_m2m_job_finish(dev->m2m_dev, inst->fh.m2m_ctx);
+ }
+ 
+@@ -1245,7 +1344,12 @@ static int wave420l_s_ctrl(struct v4l2_ctrl *ctrl)
+ 		inst->prepend_spspps = ctrl->val;
+ 		break;
+ 	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
+-		/* Handled per-frame */
++		/*
++		 * A button has no value to read back later (v4l2_ctrl_g_ctrl()
++		 * of it is always 0, so requested key frames were never
++		 * coded): latch the press for the next frame.
++		 */
++		inst->force_key_frame = true;
+ 		break;
+ 	case V4L2_CID_MPEG_VIDEO_B_FRAMES:
+ 		/*
+@@ -1571,9 +1675,15 @@ static int wave420l_init_ctrls(struct wave420l_instance *inst)
+ 			  V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE,
+ 			  0, 1, 1, 0);
+ 
++	/*
++	 * 0 = no periodic intra picture (the firmware's intraPeriod 0: only
++	 * the first).  Android's v4l2_codec2 sets 0 and forces key frames
++	 * itself; with a minimum of 1 the value was clamped to 1 and every
++	 * picture was coded intra.
++	 */
+ 	v4l2_ctrl_new_std(handler, &wave420l_ctrl_ops,
+ 			  V4L2_CID_MPEG_VIDEO_GOP_SIZE,
+-			  1, 300, 1,
++			  0, 300, 1,
+ 			  WAVE420L_DEFAULT_GOP);
+ 
+ 	v4l2_ctrl_new_std(handler, &wave420l_ctrl_ops,
+@@ -2056,6 +2166,7 @@ static int wave420l_open(struct file *file)
+ 
+ 	inst->dev = dev;
+ 	init_completion(&inst->irq_done);
++	mutex_init(&inst->drain_lock);
+ 
+ 	inst->id = ida_alloc(&dev->inst_ida, GFP_KERNEL);
+ 	if (inst->id < 0) {
+diff --git a/drivers/media/platform/amlogic/wave420l/wave420l-hw.c b/drivers/media/platform/amlogic/wave420l/wave420l-hw.c
+index 0b6e82631..e47aba019 100644
+--- a/drivers/media/platform/amlogic/wave420l/wave420l-hw.c
++++ b/drivers/media/platform/amlogic/wave420l/wave420l-hw.c
+@@ -2616,9 +2616,6 @@ int wave420l_hw_start_encode(struct wave420l_instance *inst,
+ 	 */
+ 	{
+ 		u32 enc_pic_param = 0;
+-		struct v4l2_ctrl *force_key_ctrl =
+-			v4l2_ctrl_find(&inst->ctrl_handler,
+-				       V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME);
+ 
+ 		/* CQP mode: force QP on every frame via per-frame override */
+ 		if (!inst->rc_enable) {
+@@ -2632,9 +2629,10 @@ int wave420l_hw_start_encode(struct wave420l_instance *inst,
+ 			enc_pic_param |= (b_qp << 14);  /* forcePicQpB */
+ 		}
+ 
+-		if (force_key_ctrl && v4l2_ctrl_g_ctrl(force_key_ctrl)) {
++		if (inst->force_key_frame) {
+ 			/* FORCE_KEY_FRAME: force I frame (forcePicType=0=I) */
+ 			enc_pic_param |= BIT(20);  /* forcePicTypeEnable, forcePicType=0 (I) */
++			inst->force_key_frame = false;
+ 		} else {
+ 			switch (inst->force_pic_type) {
+ 			case 1:  /* I/IDR */
+diff --git a/drivers/media/platform/amlogic/wave420l/wave420l.h b/drivers/media/platform/amlogic/wave420l/wave420l.h
+index c099288d5..349b1abdd 100644
+--- a/drivers/media/platform/amlogic/wave420l/wave420l.h
++++ b/drivers/media/platform/amlogic/wave420l/wave420l.h
+@@ -424,6 +424,7 @@ struct wave420l_instance {
+ 	struct wave420l_dev *dev;
+ 	struct v4l2_m2m_dev *m2m_dev;
+ 	struct completion irq_done;
++	struct mutex drain_lock; /* Encoder commands and IRQ buffer completion */
+ 
+ 	s32 id;
+ 	enum wave420l_inst_state state;

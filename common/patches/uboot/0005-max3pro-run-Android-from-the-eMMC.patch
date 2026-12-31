@@ -1,0 +1,678 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] max3pro: run Android from the eMMC
+
+Add a configuration to run Android on the ODROID-GO Ultra board, based on the VIM3/SEI610 flow
+in meson64_android.h: boot and recovery without A/B, boot image v2 with the DTB inside, dtbo,
+and misc for the bootloader message. Host tools are built without OpenSSL.
+
+Storage. The BootROM starts from the eMMC, so put everything there:
+- MBR with bootfs and misc. There is no GPT, because U-Boot sits where its header would go.
+- U-Boot at sector 1, environment at 3 MiB, charger state at 3.5 MiB, then the Android
+  partitions at fixed offsets. metadata takes 16 MiB from cache; Android 15+ needs it.
+- Linux gets the partitions from blkdevparts=, added to the command line.
+- Fastboot writes to raw offsets, and sets its reboot flag through the misc partition number,
+  because an MBR has no names.
+The microSD card is storage for Android only. U-Boot started from a card still boots Android
+from the eMMC.
+
+Buttons at power-on:
+- VOLUME-UP: recovery. Both: fastboot.
+- VOLUME-DOWN: show the microSD card and the eMMC as USB disks, like ROCKNIX and Hardkernel's
+  U-Boot. VOLUME-UP leaves, through a new weak ums_board_abort() hook.
+
+Charger and LED, based on Hardkernel's odroidgoU-v2015.01:
+- Read why the board powered on from the RK818 (pwron_src). After plugging in the charger, boot
+  Android's charging screen. A small record in the eMMC tells a reboot from a new plug-in.
+  charger_mode=0 turns this off.
+- Turn on the blue LED when U-Boot starts.
+
+The USB serial number comes from the SoC, unless the environment has one.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/board/amlogic/odroid-go-ultra/odroid-go-ultra.c b/board/amlogic/odroid-go-ultra/odroid-go-ultra.c
+index fb6306092..31eccbf3c 100644
+--- a/board/amlogic/odroid-go-ultra/odroid-go-ultra.c
++++ b/board/amlogic/odroid-go-ultra/odroid-go-ultra.c
+@@ -3,21 +3,157 @@
+  * Copyright (C) 2023 Neil Armstrong <neil.armstrong@linaro.org>
+  */
+ 
++#include <config.h>
+ #include <log.h>
+ #include <asm/arch/boot.h>
++#include <asm/arch/sm.h>
+ #include <power/regulator.h>
+ #include <env.h>
+ #include <asm/arch/boot.h>
++#include <dm.h>
++#include <linux/bitops.h>
++#include <power/pmic.h>
++#include <power/rk8xx_pmic.h>
++#include <button.h>
++#include <time.h>
++#include <usb_mass_storage.h>
++#include <bcb.h>
++#include <fastboot.h>
+ 
+ int mmc_get_env_dev(void)
+ {
++#ifdef MAX3PRO_EMMC_ONLY
++	/* Also when the BootROM started from the microSD card: Android is on the eMMC */
++	return 1;
++#endif
+ 	if (meson_get_boot_device() == BOOT_DEVICE_EMMC)
+ 		return 1;
+ 	return 0;
+ }
+ 
++/*
++ * Why the board powered on, from the RK818 (the main PMIC and charger, at
++ * 0x1c), as Hardkernel's U-Boot does for its charging screen: "key", "usb"
++ * (charger plugged in), "rtc", "reset" or "unknown". The register keeps the
++ * value until the PMIC itself powers off, so it is also seen on reboots.
++ */
++static void odroid_go_ultra_set_pwron_src(void)
++{
++	struct udevice *dev;
++	const char *src = "unknown";
++	int reg;
++
++	if (!IS_ENABLED(CONFIG_PMIC_RK8XX))
++		return;
++
++	if (uclass_get_device_by_name(UCLASS_PMIC, "pmic@1c", &dev))
++		return;
++
++	reg = pmic_reg_read(dev, RK8XX_ON_SOURCE);
++	if (reg < 0)
++		return;
++
++	if (reg & RK8XX_ON_PWRON)
++		src = "key";
++	else if (reg & RK8XX_ON_PLUG_IN)
++		src = "usb";
++	else if (reg & BIT(5))
++		src = "rtc";
++	else if (reg & BIT(4))
++		src = "reset";
++
++	env_set("pwron_src", src);
++	env_set_hex("pwron_src_reg", reg);
++}
++
++#ifdef MAX3PRO_EMMC_ONLY
++/*
++ * USB mass storage mode (VOLUME-DOWN at power-on, see max3pro_android.h)
++ * ends with VOLUME-UP, as in ROCKNIX's recovery mode: the handheld has no
++ * console to press CTRL+C on. Checked every 100 ms.
++ */
++bool ums_board_abort(void)
++{
++	static struct udevice *vol_up;
++	static bool looked_up;
++	static ulong last;
++
++	if (get_timer(last) < 100)
++		return false;
++	last = get_timer(0);
++
++	if (!looked_up) {
++		looked_up = true;
++		if (button_get_by_label("VOLUME-UP", &vol_up))
++			vol_up = NULL;
++	}
++
++	return vol_up && button_get_state(vol_up) == BUTTON_ON;
++}
++#endif
++
++#ifdef MAX3PRO_EMMC_ONLY
++static void max3pro_set_serial(void)
++{
++	unsigned char chip_serial[SM_SERIAL_SIZE];
++	char serial[SM_SERIAL_SIZE * 2 + 1];
++	int i;
++
++	/* Preserve a serial provisioned in the environment. */
++	if (env_get("serial#"))
++		return;
++
++	if (meson_sm_get_serial(chip_serial, sizeof(chip_serial))) {
++		log_warning("Unable to read SoC serial for Android/USB\n");
++		return;
++	}
++
++	for (i = 0; i < SM_SERIAL_SIZE; i++)
++		sprintf(serial + i * 2, "%02x", chip_serial[i]);
++	env_set("serial#", serial);
++}
++#endif
++
++#if IS_ENABLED(CONFIG_FASTBOOT_FLASH_MMC) && IS_ENABLED(CONFIG_CMD_BCB)
++/*
++ * "fastboot reboot bootloader" / "reboot fastboot" / "reboot recovery": the
++ * generic code looks misc up by name, but the eMMC has an MBR (no names).
++ * Use the partition number the boot scripts use (misc_part).
++ */
++int fastboot_set_reboot_flag(enum fastboot_reboot_reason reason)
++{
++	static const char * const boot_cmds[] = {
++		[FASTBOOT_REBOOT_REASON_BOOTLOADER] = "bootonce-bootloader",
++		[FASTBOOT_REBOOT_REASON_FASTBOOTD] = "boot-fastboot",
++		[FASTBOOT_REBOOT_REASON_RECOVERY] = "boot-recovery"
++	};
++	char part[8];
++	int ret;
++
++	if (reason >= FASTBOOT_REBOOT_REASONS_COUNT)
++		return -EINVAL;
++
++	snprintf(part, sizeof(part), "%s", env_get("misc_part") ?: "2");
++
++	ret = bcb_find_partition_and_load("mmc", CONFIG_FASTBOOT_FLASH_MMC_DEV,
++					  part);
++	if (!ret)
++		ret = bcb_set(BCB_FIELD_COMMAND, boot_cmds[reason]);
++	if (!ret)
++		ret = bcb_store();
++	bcb_reset();
++
++	return ret;
++}
++#endif
++
+ int misc_init_r(void)
+ {
++#ifdef MAX3PRO_EMMC_ONLY
++	max3pro_set_serial();
++#endif
++	odroid_go_ultra_set_pwron_src();
++
+ 	if (meson_get_soc_pack() == 64) {
+ 		env_set("fdtfile", "meson-g12b-odroid-go-ultra.dtb");
+ 	} else {
+diff --git a/cmd/usb_mass_storage.c b/cmd/usb_mass_storage.c
+index e8b87045b..a1eb96bb3 100644
+--- a/cmd/usb_mass_storage.c
++++ b/cmd/usb_mass_storage.c
+@@ -143,6 +143,11 @@ cleanup:
+ 	return ret;
+ }
+ 
++__weak bool ums_board_abort(void)
++{
++	return false;
++}
++
+ static int do_usb_mass_storage(struct cmd_tbl *cmdtp, int flag,
+ 			       int argc, char *const argv[])
+ {
+@@ -240,6 +245,12 @@ static int do_usb_mass_storage(struct cmd_tbl *cmdtp, int flag,
+ 			goto cleanup_register;
+ 		}
+ 
++		if (ums_board_abort()) {
++			printf("\rOperation aborted by the board.\n");
++			rc = CMD_RET_SUCCESS;
++			goto cleanup_register;
++		}
++
+ 		if (IS_ENABLED(CONFIG_CMD_UMS_ABORT_KEYED)) {
+ 			/* Abort by pressing any key */
+ 			if (tstc()) {
+diff --git a/configs/max3pro_android_defconfig b/configs/max3pro_android_defconfig
+new file mode 100644
+index 000000000..cf953414a
+--- /dev/null
++++ b/configs/max3pro_android_defconfig
+@@ -0,0 +1,104 @@
++CONFIG_ARM=y
++CONFIG_SYS_BOARD="odroid-go-ultra"
++CONFIG_ARCH_MESON=y
++CONFIG_SYS_CONFIG_NAME="max3pro_android"
++CONFIG_TEXT_BASE=0x01000000
++CONFIG_NR_DRAM_BANKS=1
++CONFIG_HAS_CUSTOM_SYS_INIT_SP_ADDR=y
++CONFIG_CUSTOM_SYS_INIT_SP_ADDR=0x20000000
++CONFIG_DM_GPIO=y
++CONFIG_DEFAULT_DEVICE_TREE="amlogic/meson-g12b-odroid-go-ultra"
++CONFIG_OF_LIBFDT_OVERLAY=y
++CONFIG_EFI_LOADER=n
++CONFIG_DM_RESET=y
++CONFIG_MESON_G12A=y
++CONFIG_SYS_LOAD_ADDR=0x20000000
++CONFIG_DEBUG_UART_BASE=0xff803000
++CONFIG_DEBUG_UART_CLOCK=24000000
++CONFIG_DEBUG_UART=y
++CONFIG_REMAKE_ELF=y
++CONFIG_FIT=y
++CONFIG_FIT_VERBOSE=y
++CONFIG_OF_BOARD_SETUP=y
++# CONFIG_DISPLAY_CPUINFO is not set
++# CONFIG_BOARD_INIT is not set
++CONFIG_MISC_INIT_R=y
++CONFIG_SYS_MAXARGS=32
++# CONFIG_CMD_BDI is not set
++# CONFIG_CMD_IMI is not set
++CONFIG_CMD_DFU=y
++CONFIG_CMD_GPIO=y
++# CONFIG_CMD_LOADS is not set
++CONFIG_CMD_MMC=y
++CONFIG_CMD_USB=y
++CONFIG_CMD_USB_MASS_STORAGE=y
++# CONFIG_CMD_SETEXPR is not set
++CONFIG_CMD_PMIC=y
++CONFIG_CMD_REGULATOR=y
++CONFIG_OF_CONTROL=y
++CONFIG_ENV_RELOC_GD_ENV_ADDR=y
++CONFIG_ADC=y
++CONFIG_SARADC_MESON=y
++CONFIG_BUTTON=y
++CONFIG_BUTTON_ADC=y
++CONFIG_BUTTON_GPIO=y
++CONFIG_DFU_RAM=y
++CONFIG_DM_I2C=y
++CONFIG_SYS_I2C_MESON=y
++CONFIG_MMC_MESON_GX=y
++CONFIG_MESON_G12A_USB_PHY=y
++CONFIG_PINCTRL=y
++CONFIG_PINCTRL_MESON_G12A=y
++CONFIG_POWER_DOMAIN=y
++CONFIG_MESON_EE_POWER_DOMAIN=y
++CONFIG_DM_PMIC=y
++CONFIG_PMIC_RK8XX=y
++CONFIG_DM_REGULATOR=y
++CONFIG_DM_REGULATOR_FIXED=y
++CONFIG_DM_REGULATOR_GPIO=y
++CONFIG_REGULATOR_RK8XX=y
++CONFIG_DEBUG_UART_ANNOUNCE=y
++CONFIG_DEBUG_UART_SKIP_INIT=y
++CONFIG_MESON_SERIAL=y
++CONFIG_SYSINFO=y
++CONFIG_SYSINFO_SMBIOS=y
++CONFIG_USB=y
++CONFIG_DM_USB_GADGET=y
++CONFIG_USB_XHCI_HCD=y
++CONFIG_USB_XHCI_DWC3=y
++CONFIG_USB_DWC3=y
++# CONFIG_USB_DWC3_GADGET is not set
++CONFIG_USB_DWC3_MESON_G12A=y
++CONFIG_USB_GADGET=y
++CONFIG_USB_GADGET_VENDOR_NUM=0x1b8e
++CONFIG_USB_GADGET_PRODUCT_NUM=0xfada
++CONFIG_USB_GADGET_DWC2_OTG=y
++CONFIG_USB_GADGET_DWC2_OTG_PHY_BUS_WIDTH_8=y
++CONFIG_USB_GADGET_DOWNLOAD=y
++CONFIG_IDENT_STRING=" max3pro-android"
++CONFIG_ENV_SIZE=0x10000
++CONFIG_ENV_OFFSET=0x300000
++CONFIG_ENV_IS_IN_MMC=y
++CONFIG_ENV_MMC_DEVICE_INDEX=1
++CONFIG_SUPPORT_EMMC_BOOT=y
++CONFIG_SYS_MALLOC_LEN=0x08000000
++CONFIG_ANDROID_BOOT_IMAGE=y
++CONFIG_ANDROID_BOOT_IMAGE_IGNORE_BLOB_ADDR=y
++CONFIG_CMD_ABOOTIMG=y
++CONFIG_CMD_ADTIMG=y
++CONFIG_CMD_BCB=y
++CONFIG_CMD_GPT=y
++CONFIG_RANDOM_UUID=y
++CONFIG_CMD_FASTBOOT=y
++CONFIG_USB_FUNCTION_FASTBOOT=y
++CONFIG_FASTBOOT_BUF_ADDR=0x20000000
++CONFIG_FASTBOOT_BUF_SIZE=0x30000000
++CONFIG_FASTBOOT_FLASH=y
++CONFIG_FASTBOOT_FLASH_MMC_DEV=1
++# CONFIG_FIT_SIGNATURE is not set
++# CONFIG_TOOLS_KWBIMAGE is not set
++# CONFIG_TOOLS_LIBCRYPTO is not set
++CONFIG_LED=y
++CONFIG_LED_GPIO=y
++CONFIG_CMD_LED=y
++CONFIG_DOS_PARTITION=y
+diff --git a/include/configs/max3pro_android.h b/include/configs/max3pro_android.h
+new file mode 100644
+index 000000000..1898ab617
+--- /dev/null
++++ b/include/configs/max3pro_android.h
+@@ -0,0 +1,316 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Android boot for the Powkiddy RGB10 Max 3 Pro (an ODROID-GO Ultra design).
++ *
++ * Based on meson64_android.h (the VIM3 / SEI610 "yukawa" flow), changed for
++ * this board:
++ *  - Everything is on the eMMC (mmc 1), the way the BootROM boots this
++ *    device. The microSD card (mmc 0) is storage for Android only: U-Boot
++ *    never reads or writes it, except for a PC in USB mass storage mode
++ *    (below). The BootROM only starts from the card while a button grounds
++ *    the eMMC; a card with this U-Boot then still boots Android from the
++ *    eMMC. The eMMC image is made by
++ *    device/amlogic/common/tools/mksdcard.sh (emmc.img, offsets in MiB):
++ *      0          MBR: partition 1 = bootfs (reserved), partition 2 = misc
++ *      sector 1   U-Boot FIP (where the BootROM loads it from)
++ *      3          U-Boot environment (64 KiB); 3.5: charger mode state
++ *      4          bootfs, 16 MiB, reserved (empty)
++ *      20 misc 1, 21 dtbo 8, 29 boot 32, 61 recovery 32, 93 cache 240,
++ *      333 metadata 16, 349 super 2304, 2653 userdata to the end of the eMMC
++ *    There is no GPT: its header would sit in sector 1, on the FIP. U-Boot
++ *    reads dtbo/boot/recovery at fixed offsets and misc through the MBR;
++ *    Linux gets every partition with its name from blkdevparts= (emmc_parts,
++ *    added to the kernel command line here; the dtbo makes the eMMC mmcblk0),
++ *    so userdata ("-") takes the rest of the eMMC.
++ *  - Boot image header v2 with a single DTB (index 0); the dtbo partition,
++ *    when present, is applied on top of it.
++ *  - Buttons held at power-on:
++ *      VOLUME-DOWN              USB mass storage: the eMMC and the microSD
++ *                               card show up as disks on a PC (write
++ *                               emmc.img with any disk imager, back up or
++ *                               restore the eMMC); VOLUME-UP reboots
++ *      VOLUME-UP                recovery
++ *      VOLUME-UP + VOLUME-DOWN  fastboot
++ *    The USB mass storage mode is the one ROCKNIX and Hardkernel's U-Boot
++ *    offer (ROCKNIX does it in its initramfs, here U-Boot does it).
++ *  - Powered on by plugging in the charger: Android charger mode
++ *    (androidboot.mode=charger), like Hardkernel's charging screen.
++ *  - The blue LED goes on when U-Boot runs (the kernel then makes it blink).
++ *  - extra_bootargs (U-Boot env) is added to the kernel command line, to try
++ *    kernel options without rebuilding boot.img.
++ *
++ * The layout below must match the layout comment in BoardConfig.mk and
++ * sdcard/mksdcard.sh in device/amlogic/max3pro.
++ */
++
++#ifndef __MAX3PRO_ANDROID_CONFIG_H
++#define __MAX3PRO_ANDROID_CONFIG_H
++
++/* U-Boot environment on the eMMC only (board/amlogic/odroid-go-ultra) */
++#define MAX3PRO_EMMC_ONLY
++
++/*
++ * eMMC layout in 512-byte sectors (start, count), see the top of this
++ * file. userdata has no fixed size: Linux takes it to the end of the eMMC.
++ */
++#define DISK_LAYOUT \
++	"emmc_parts=blkdevparts=mmcblk0:16M@4M(bootfs),1M(misc),8M(dtbo),32M(boot)," \
++		"32M(recovery),240M(cache),16M(metadata),2304M(super),-(userdata)\0" \
++	"misc_part=2\0" \
++	"dtbo_blk=0xa800\0" \
++	"dtbo_cnt=0x4000\0" \
++	"boot_blk=0xe800\0" \
++	"boot_cnt=0x10000\0" \
++	"recovery_blk=0x1e800\0" \
++	"recovery_cnt=0x10000\0" \
++	"fastboot_raw_partition_bootloader=0x1 0x17ff\0" \
++	"fastboot_raw_partition_bootenv=0x1800 0x80\0" \
++	"fastboot_raw_partition_misc=0xa000 0x800\0" \
++	"fastboot_raw_partition_dtbo=0xa800 0x4000\0" \
++	"fastboot_raw_partition_boot=0xe800 0x10000\0" \
++	"fastboot_raw_partition_recovery=0x1e800 0x10000\0" \
++	"fastboot_raw_partition_cache=0x2e800 0x78000\0" \
++	"fastboot_raw_partition_metadata=0xa6800 0x8000\0" \
++	"fastboot_raw_partition_super=0xae800 0x480000\0"
++
++/*
++ * Android is always on the eMMC (mmc 1); tells Android which controller
++ * that is (androidboot.boot_devices) and where its partitions are
++ * (blkdevparts=, ${emmc_parts}: kept out of boot.img, whose command line
++ * field is only 512 bytes). Without the eMMC's MBR
++ * entries, U-Boot stops in fastboot (see bootcmd_fastboot).
++ */
++#define BOOTENV_DEV_SELECT(devtypeu, devtypel, instance) \
++	"bootcmd_select=" \
++		"setenv mmcdev 1;" \
++		"setenv max3pro_bootdev soc/ffe07000.mmc;" \
++		"mmc dev 1;" \
++		"setenv bootargs \"androidboot.boot_devices=${max3pro_bootdev} ${emmc_parts} " \
++			"androidboot.serialno=${serial#} ${extra_bootargs}\";" \
++		"led led-blue on\0"
++
++#define BOOTENV_DEV_NAME_SELECT(devtypeu, devtypel, instance) \
++		"select "
++
++/*
++ * VOLUME-DOWN alone: export the eMMC (LUN 0) and the microSD card (LUN 1)
++ * over the USB-C port until VOLUME-UP is pressed (ums_board_abort() in
++ * board/amlogic/odroid-go-ultra), then reboot. With only one of them
++ * present, that one is exported.
++ */
++#define BOOTENV_DEV_UMS(devtypeu, devtypel, instance) \
++	"bootcmd_ums=" \
++		"if button VOLUME-DOWN; then " \
++			"if button VOLUME-UP; then; else " \
++				"echo USB mass storage: eMMC + microSD card, VOLUME-UP to reboot;" \
++				"if ums 0 mmc 1,0; then; " \
++				"elif ums 0 mmc 1; then; " \
++				"else ums 0 mmc 0; fi;" \
++				"reset;" \
++			"fi;" \
++		"fi\0"
++
++#define BOOTENV_DEV_NAME_UMS(devtypeu, devtypel, instance) \
++		"ums "
++
++#define BOOTENV_DEV_FASTBOOT(devtypeu, devtypel, instance) \
++	"bootcmd_fastboot=" \
++		"setenv run_fastboot 0;" \
++		"if test \"${boot_source}\" = \"usb\"; then " \
++			"echo Fastboot forced by USB ROM boot;" \
++			"setenv run_fastboot 1;" \
++		"fi;" \
++		"if button VOLUME-DOWN; then " \
++			"if button VOLUME-UP; then " \
++				"echo Fastboot buttons are pressed;" \
++				"setenv run_fastboot 1;" \
++			"fi;" \
++		"fi;" \
++		"if test \"${run_fastboot}\" -eq 0; then " \
++			"if part size mmc 1 ${misc_part} p_size; then; " \
++			"else " \
++				"echo No Android layout on the eMMC, write emmc.img;" \
++				"setenv run_fastboot 1;" \
++			"fi;" \
++		"fi;" \
++		"if test \"${run_fastboot}\" -eq 0; then " \
++			"if bcb load mmc 1 ${misc_part}; then " \
++				"if bcb test command = bootonce-bootloader; then " \
++					"echo BCB: Bootloader boot...;" \
++					"bcb clear command; bcb store;" \
++					"setenv run_fastboot 1;" \
++				"elif bcb test command = boot-fastboot; then " \
++					"echo BCB: fastboot userspace boot...;" \
++					"setenv force_recovery 1;" \
++				"fi;" \
++			"else " \
++				"echo Warning: BCB is corrupted or does not exist;" \
++			"fi;" \
++		"fi;" \
++		"if test \"${run_fastboot}\" -eq 1; then " \
++			"echo Running Fastboot...;" \
++			"fastboot usb 0;" \
++		"fi\0"
++
++#define BOOTENV_DEV_NAME_FASTBOOT(devtypeu, devtypel, instance) \
++		"fastboot "
++
++/*
++ * Boot image (or recovery image) in ${loadaddr} -> DTB at ${fdt_addr_r},
++ * with entry 0 of the dtbo partition applied when there is one.
++ */
++#define PREPARE_FDT \
++	"echo Preparing FDT...;" \
++	"abootimg addr ${loadaddr};" \
++	"abootimg get dtb --index=${adtb_idx} dtb_start dtb_size;" \
++	"cp.b ${dtb_start} ${fdt_addr_r} ${dtb_size};" \
++	"fdt addr ${fdt_addr_r} 0x80000;" \
++	"if mmc read ${dtboaddr} ${dtbo_blk} ${dtbo_cnt} && " \
++			"adtimg addr ${dtboaddr}; then " \
++		"if adtimg get dt --index=0 dtbo0_addr; then " \
++			"echo Applying dtbo entry 0...;" \
++			"fdt apply ${dtbo0_addr};" \
++		"fi;" \
++	"fi;"
++
++#define BOOT_ANDROID_PART(part) \
++	"if mmc read ${loadaddr} ${" part "_blk} ${" part "_cnt}; then " \
++		PREPARE_FDT \
++		"bootm ${loadaddr} ${loadaddr} ${fdt_addr_r};" \
++	"fi;"
++
++#define BOOTENV_DEV_RECOVERY(devtypeu, devtypel, instance) \
++	"bootcmd_recovery=" \
++		"setenv run_recovery 0;" \
++		"if button VOLUME-UP; then " \
++			"if button VOLUME-DOWN; then; else " \
++				"echo Recovery button is pressed;" \
++				"setenv run_recovery 1;" \
++			"fi;" \
++		"fi;" \
++		"if bcb load mmc 1 ${misc_part}; then " \
++			"if bcb test command = boot-recovery; then " \
++				"echo BCB: Recovery boot...;" \
++				"setenv run_recovery 1;" \
++			"fi;" \
++		"fi;" \
++		"if test \"${skip_recovery}\" -eq 1; then " \
++			"echo Recovery skipped by environment;" \
++			"setenv run_recovery 0;" \
++		"fi;" \
++		"if test \"${force_recovery}\" -eq 1; then " \
++			"echo Recovery forced by environment;" \
++			"setenv run_recovery 1;" \
++		"fi;" \
++		"if test \"${run_recovery}\" -eq 1; then " \
++			"echo Running Android Recovery...;" \
++			BOOT_ANDROID_PART("recovery") \
++			"echo Failed to boot Android recovery...;" \
++			"reset;" \
++		"fi\0"
++
++#define BOOTENV_DEV_NAME_RECOVERY(devtypeu, devtypel, instance) \
++		"recovery "
++
++/*
++ * Charger mode. The RK818 reports "usb" as the power-on source until the
++ * PMIC itself powers off, so a reboot out of the charger screen would look
++ * like another plug-in. charger_state, kept in one sector of the eMMC at
++ * 3.5 MiB (after the environment), tells them apart:
++ *   0  last power-on was by the power key
++ *   1  booted into charger mode for this plug-in
++ *   2  left charger mode (power key in the charger screen), boot normally
++ * Plugging in again after shutting down from state 2 boots normally once;
++ * the next power-key start resets it.
++ */
++#define CHARGER_ENV \
++	"charger_mode=1\0" \
++	"charger_state_blk=0x1c00\0" \
++	"charger_state_load=" \
++		"setenv charger_state 0;" \
++		"if mmc dev 1 && mmc read ${dtboaddr} ${charger_state_blk} 1; then " \
++			"env import -c ${dtboaddr} 0x200 charger_state;" \
++		"fi\0" \
++	"charger_state_save=" \
++		"env export -c -s 0x200 ${dtboaddr} charger_state;" \
++		"if mmc dev 1; then " \
++			"mmc write ${dtboaddr} ${charger_state_blk} 1;" \
++		"fi\0" \
++	"charger_check=" \
++		"setenv charger_boot 0;" \
++		"run charger_state_load;" \
++		"if test \"${pwron_src}\" = usb; then " \
++			"if test \"${charger_state}\" = 1; then " \
++				"setenv charger_state 2; run charger_state_save;" \
++			"elif test \"${charger_state}\" != 2 && " \
++					"test \"${charger_mode}\" = 1; then " \
++				"setenv charger_state 1; run charger_state_save;" \
++				"setenv charger_boot 1;" \
++			"fi;" \
++		"elif test \"${charger_state}\" != 0; then " \
++			"setenv charger_state 0; run charger_state_save;" \
++		"fi;" \
++		"if test ${charger_boot} -eq 1; then " \
++			"echo Powered on by the charger: Android charger mode;" \
++			"setenv bootargs \"${bootargs} androidboot.mode=charger\";" \
++		"fi\0"
++
++#define BOOTENV_DEV_SYSTEM(devtypeu, devtypel, instance) \
++	"bootcmd_system=" \
++		"run charger_check;" \
++		"echo Loading Android boot partition...;" \
++		BOOT_ANDROID_PART("boot") \
++		"echo Failed to boot Android...;\0"
++
++#define BOOTENV_DEV_NAME_SYSTEM(devtypeu, devtypel, instance) \
++		"system "
++
++#define BOOTENV_DEV_PANIC(devtypeu, devtypel, instance) \
++	"bootcmd_panic=" \
++		"fastboot usb 0;" \
++		"reset\0"
++
++#define BOOTENV_DEV_NAME_PANIC(devtypeu, devtypel, instance) \
++		"panic "
++
++#define BOOT_TARGET_DEVICES(func) \
++	func(SELECT, select, na) \
++	func(UMS, ums, na) \
++	func(FASTBOOT, fastboot, na) \
++	func(RECOVERY, recovery, na) \
++	func(SYSTEM, system, na) \
++	func(PANIC, panic, na)
++
++/*
++ * Memory map (the board has 2 GiB; BL31 keeps 0x05000000-0x05300000):
++ *   0x01000000 DTB (512 KiB, room for the dtbo)
++ *   0x08200000 kernel, decompressed from Image.gz (2 MiB aligned, up to 174 MiB)
++ *   0x13000000 ramdisk
++ *   0x20000000 raw boot/recovery image (32 MiB partitions)
++ *   0x22000000 dtbo partition (8 MiB)
++ * ${loadaddr} comes from CONFIG_SYS_LOAD_ADDR. CONFIG_ANDROID_BOOT_IMAGE_IGNORE_BLOB_ADDR
++ * makes bootm use these instead of the load addresses in the boot image header.
++ */
++#define CFG_EXTRA_ENV_SETTINGS \
++	"board=g12b\0" \
++	"board_name=max3pro\0" \
++	"mmcdev=1\0" \
++	"adtb_idx=0\0" \
++	DISK_LAYOUT \
++	"stdin=" STDIN_CFG "\0" \
++	"stdout=" STDOUT_CFG "\0" \
++	"stderr=" STDOUT_CFG "\0" \
++	"fdt_addr_r=0x01000000\0" \
++	"kernel_addr_r=0x08200000\0" \
++	"kernel_comp_addr_r=0x0d080000\0" \
++	"kernel_comp_size=0x2000000\0" \
++	"ramdisk_addr_r=0x13000000\0" \
++	"scriptaddr=0x08000000\0" \
++	"pxefile_addr_r=0x01080000\0" \
++	"dtboaddr=0x22000000\0" \
++	CHARGER_ENV \
++	BOOTENV
++
++#include <configs/meson64.h>
++
++#endif /* __MAX3PRO_ANDROID_CONFIG_H */
+diff --git a/include/usb_mass_storage.h b/include/usb_mass_storage.h
+index 9be704ea8..7bb3b97e4 100644
+--- a/include/usb_mass_storage.h
++++ b/include/usb_mass_storage.h
+@@ -26,6 +26,16 @@ struct ums {
+ };
+ 
+ int fsg_init(struct ums *ums_devs, int count, struct udevice *udc);
++
++/**
++ * ums_board_abort() - let the board end the ums command
++ *
++ * Called while ums is exporting the devices, for boards without a console
++ * to press CTRL+C on (a button, for example). The default never aborts.
++ *
++ * Return: true to stop exporting and return from the ums command
++ */
++bool ums_board_abort(void);
+ void fsg_cleanup(void);
+ int fsg_main_thread(void *);
+ int fsg_add(struct usb_configuration *c);

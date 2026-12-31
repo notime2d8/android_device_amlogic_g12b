@@ -1,0 +1,68 @@
+From: max3pro <max3pro@localhost>
+Subject: [PATCH] mali: don't drop devfreq when the thermal zone is not ready
+
+The simple power model returned -EPROBE_DEFER when the thermal zone named
+in the device tree (cpu-thermal) was not registered yet. Nothing defers
+the probe on that: IPA initialisation fails, kbase_backend_devfreq_init()
+logs "Continuing without devfreq" and the GPU clock stays where the boot
+loader left it. On the RGB10 Max 3 Pro that is the 24 MHz crystal:
+
+  recalculation of power model mali-simple-power-model returned error -517
+  IPA initialization failed
+  Continuing without devfreq
+
+Use the fallback temperature instead and let the temperature poll thread
+pick the zone up once it exists.
+---
+diff --git a/drivers/gpu/arm/midgard/ipa/mali_kbase_ipa_simple.c b/drivers/gpu/arm/midgard/ipa/mali_kbase_ipa_simple.c
+--- a/drivers/gpu/arm/midgard/ipa/mali_kbase_ipa_simple.c
++++ b/drivers/gpu/arm/midgard/ipa/mali_kbase_ipa_simple.c
+@@ -163,7 +163,26 @@
+ 				temp = FALLBACK_STATIC_TEMPERATURE;
+ 			}
+ 		} else {
++			char tz_name[THERMAL_NAME_LENGTH];
++
+ 			temp = FALLBACK_STATIC_TEMPERATURE;
++
++			/* The zone named in the device tree may be registered
++			 * after this driver has probed (its sensor driver
++			 * probes later): keep looking for it. The name is
++			 * compared again before the pointer is stored, as in
++			 * kbase_simple_power_model_recalculate().
++			 */
++			strscpy(tz_name, model_data->tz_name, sizeof(tz_name));
++			if (tz_name[0]) {
++				tz = thermal_zone_get_zone_by_name(tz_name);
++				if (!IS_ERR_OR_NULL(tz) &&
++				    strncmp(tz_name, model_data->tz_name, sizeof(tz_name)) == 0) {
++					WRITE_ONCE(model_data->gpu_tz, tz);
++					pr_info("mali: power model now uses thermal zone '%s'\n",
++						tz_name);
++				}
++			}
+ 		}
+ 
+ 		WRITE_ONCE(model_data->current_temperature, temp);
+@@ -318,10 +337,18 @@
+ 		mutex_lock(&model->kbdev->ipa.lock);
+ 
+ 		if (IS_ERR_OR_NULL(tz)) {
++			/* Not an error: -EPROBE_DEFER here made devfreq
++			 * initialisation fail for good ("Continuing without
++			 * devfreq"), which leaves the GPU clock at its boot
++			 * rate. Use the fallback temperature until
++			 * poll_temperature() finds the zone.
++			 */
+ 			pr_warn_ratelimited(
+-				"Error %d getting thermal zone \'%s\', not yet ready?\n",
+-				PTR_ERR_OR_ZERO(tz), tz_name);
+-			return -EPROBE_DEFER;
++				"Error %d getting thermal zone \'%s\', not yet ready? Using %u until it is\n",
++				PTR_ERR_OR_ZERO(tz), tz_name, FALLBACK_STATIC_TEMPERATURE);
++			if (strncmp(tz_name, model_data->tz_name, sizeof(tz_name)) == 0)
++				model_data->gpu_tz = NULL;
++			return 0;
+ 		}
+ 
+ 		/* Check if another thread raced against us & updated the

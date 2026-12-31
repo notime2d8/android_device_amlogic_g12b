@@ -1,0 +1,85 @@
+// Mali-G52 user-space driver r51p0-00eac0 from Arm's ODROID-N2+ package
+// (BXODROIDN2PA). gpu/setup-mali.sh copies this file to
+// vendor/arm/mali/gpu/prebuilt/Android.bp, next to the libraries.
+//
+// The module names carry an _arm suffix and are installed under the usual
+// file names (stem); the suffix kept them apart from the old Amlogic blob
+// (module libGLES_mali, removed 2026-11-07).
+//
+// The libraries were built for Android 13 and link the libraries below
+// dynamically. check_elf_files is off (prebuilt), so they are listed here:
+// that way their vendor variants are built and installed with the blob.
+// The blob was linked against graphics.common V3, but libgralloctypes
+// (also needed) links the current graphics.common, and Soong refuses a module
+// that depends on two versions of one aidl_interface. So -V3-ndk.so is
+// brought in by libmax3pro_mali_r51_common_v3 below, an empty library that
+// gpu/arm_r51.mk installs on its own. At runtime the two versions are
+// separate libraries (-V3-ndk.so next to -V7-ndk.so).
+
+cc_defaults {
+    name: "max3pro_mali_r51_defaults",
+    vendor: true,
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+    shared_libs: [
+        "android.hardware.graphics.allocator-V1-ndk",
+        "android.hardware.graphics.mapper@4.0",
+        "libbase",
+        "libbinder_ndk",
+        "libcutils",
+        "libdmabufheap",
+        "libgralloctypes",
+        "libhardware",
+        "libhidlbase",
+        "liblog",
+        "libnativewindow",
+        "libutils",
+        "libz",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libGLES_mali_arm",
+    stem: "libGLES_mali",
+    defaults: ["max3pro_mali_r51_defaults"],
+    relative_install_path: "egl",
+    target: {
+        android_arm: { srcs: ["lib/egl/libGLES_mali.so"] },
+        android_arm64: { srcs: ["lib64/egl/libGLES_mali.so"] },
+    },
+}
+
+// Vulkan loader entry (ro.hardware.vulkan=mali); forwards to libGLES_mali
+cc_prebuilt_library_shared {
+    name: "vulkan.mali_arm",
+    stem: "vulkan.mali",
+    defaults: ["max3pro_mali_r51_defaults"],
+    relative_install_path: "hw",
+    required: ["libGLES_mali_arm"],
+    target: {
+        android_arm: { srcs: ["lib/hw/vulkan.mali.so"] },
+        android_arm64: { srcs: ["lib64/hw/vulkan.mali.so"] },
+    },
+}
+
+// OpenCL 3.0 entry; forwards to libGLES_mali
+cc_prebuilt_library_shared {
+    name: "libOpenCL_arm",
+    stem: "libOpenCL",
+    defaults: ["max3pro_mali_r51_defaults"],
+    required: ["libGLES_mali_arm"],
+    target: {
+        android_arm: { srcs: ["lib/libOpenCL.so"] },
+        android_arm64: { srcs: ["lib64/libOpenCL.so"] },
+    },
+}
+
+// Installs android.hardware.graphics.common-V3-ndk.so for the blob (see the
+// top of this file); the library itself is empty.
+cc_library_shared {
+    name: "libmax3pro_mali_r51_common_v3",
+    vendor: true,
+    shared_libs: ["android.hardware.graphics.common-V3-ndk"],
+}

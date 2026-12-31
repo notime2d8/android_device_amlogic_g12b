@@ -1,0 +1,670 @@
+# Project: packages/apps/DocumentsUI
+# Group: handheld
+# Label: File picker with a gamepad: D-pad focus, L1 sidebar/files, R1 mark a file, L2/R2 page, X search, Y new folder, Start confirms. Opens on the SD card when there is one, asks no extra confirmation, and can pick the storage root or Download.
+# Source: losrock patches (Miyoo Flip), rebased onto los17; sidebar Kotlin fix and the D-pad reachability / R1 / Start / SD-card-default additions made here
+#
+diff --git a/src/com/android/documentsui/AbstractActionHandler.java b/src/com/android/documentsui/AbstractActionHandler.java
+index f72ff6f..17d345d 100644
+--- a/src/com/android/documentsui/AbstractActionHandler.java
++++ b/src/com/android/documentsui/AbstractActionHandler.java
+@@ -1355,6 +1355,25 @@ public abstract class AbstractActionHandler<T extends FragmentActivity & CommonA
+                 Providers.ROOT_ID_DEVICE), UserId.DEFAULT_USER);
+     }
+ 
++    /**
++     * Handheld: opens the SD card's root if one is mounted and fits the current request (e.g. it
++     * must be writable for Save). Games and ROMs normally live there, not on internal storage.
++     *
++     * @return true if the SD card root is being loaded.
++     */
++    protected final boolean loadSdCardRoot() {
++        final Collection<RootInfo> storageRoots = mProviders.getRootsForAuthorityBlocking(
++                UserId.DEFAULT_USER, Providers.AUTHORITY_STORAGE);
++        for (RootInfo root : ProvidersAccess.getMatchingRoots(storageRoots, mState)) {
++            if (root.isSd()) {
++                loadRoot(DocumentsContract.buildRootUri(root.authority, root.rootId),
++                        UserId.DEFAULT_USER);
++                return true;
++            }
++        }
++        return false;
++    }
++
+     protected final void loadHomeDir() {
+         Uri defaultUri = getDefaultRootUri(mState.action);
+         loadRoot(defaultUri, UserId.DEFAULT_USER);
+diff --git a/src/com/android/documentsui/BaseActivity.java b/src/com/android/documentsui/BaseActivity.java
+index a37b9e3..b7f6d0a 100644
+--- a/src/com/android/documentsui/BaseActivity.java
++++ b/src/com/android/documentsui/BaseActivity.java
+@@ -746,7 +746,10 @@ public abstract class BaseActivity
+         state.sortModel = SortModel.createModel();
+         state.localOnly = intent.getBooleanExtra(Intent.EXTRA_LOCAL_ONLY, false);
+         state.excludedAuthorities = getExcludedAuthorities();
+-        state.restrictScopeStorage = Shared.shouldRestrictStorageAccessFramework(this);
++        // Handheld: don't block picking the storage root or Download as a folder
++        // (emulators/frontends need it). Android/data and Android/obb stay hidden by
++        // ExternalStorageProvider regardless.
++        state.restrictScopeStorage = false;
+         boolean showHiddenFiles =
+                 LocalPreferences.getShowHiddenFiles(
+                         getApplicationContext(),
+@@ -1163,6 +1166,23 @@ public abstract class BaseActivity
+         return null;
+     }
+ 
++    /**
++     * Gamepad shortcut: shows the "New folder" dialog when the toolbar would offer it.
++     *
++     * @return true if the dialog was shown.
++     */
++    public boolean showCreateDirectoryDialogFromShortcut() {
++        if (!canCreateDirectoryFromShortcut()) {
++            return false;
++        }
++        getInjector().actions.showCreateDirectoryDialog();
++        return true;
++    }
++
++    protected boolean canCreateDirectoryFromShortcut() {
++        return canCreateDirectory();
++    }
++
+     /**
+      * Returns true if a directory can be created in the current location.
+      */
+diff --git a/src/com/android/documentsui/FocusManager.java b/src/com/android/documentsui/FocusManager.java
+index 1fe2f19..0cf3260 100644
+--- a/src/com/android/documentsui/FocusManager.java
++++ b/src/com/android/documentsui/FocusManager.java
+@@ -25,6 +25,7 @@ import static com.android.documentsui.util.Material3Config.getRes;
+ 
+ import android.content.res.ColorStateList;
+ import android.database.Cursor;
++import android.graphics.Rect;
+ import android.os.Handler;
+ import android.os.Looper;
+ import android.os.SystemClock;
+@@ -49,6 +50,8 @@ import androidx.recyclerview.selection.SelectionTracker;
+ import androidx.recyclerview.widget.GridLayoutManager;
+ import androidx.recyclerview.widget.RecyclerView;
+ 
++import com.google.android.material.appbar.AppBarLayout;
++
+ import com.android.documentsui.Model.Update;
+ import com.android.documentsui.base.EventListener;
+ import com.android.documentsui.base.Events;
+@@ -83,6 +86,11 @@ public final class FocusManager extends FocusDelegate<String> implements FocusHa
+ 
+     private boolean mNavDrawerHasFocus;
+ 
++    // losrock (from GammaOS): the directory app bar's expanded state as driven by controller
++    // navigation, so it is only toggled on a real change (no re-animating on every key press).
++    private boolean mAppBarStateKnown;
++    private boolean mAppBarExpanded = true;
++
+     public FocusManager(
+             Features features,
+             SelectionTracker<String> selectionMgr,
+@@ -104,6 +112,13 @@ public final class FocusManager extends FocusDelegate<String> implements FocusHa
+         // O has built-in keyboard navigation support.
+         assert(!mFeatures.isSystemKeyboardNavigationEnabled());
+         boolean focusChanged = false;
++        // Go by where focus really is: mNavDrawerHasFocus goes stale when the drawer is closed or
++        // focus is moved some other way (back, touch, D-pad onto the toolbar), and then the
++        // gamepad's L1 / keyboard Tab went to the wrong area.
++        final boolean listHasFocus = mScope.isValid() && mScope.view.hasFocus();
++        final boolean rootsHaveFocus = !listHasFocus && mNavDrawerHasFocus
++                && (!mDrawer.isPresent() || mDrawer.isOpen());
++        mNavDrawerHasFocus = rootsHaveFocus;
+         if (mNavDrawerHasFocus) {
+             mDrawer.setOpen(false);
+             focusChanged = focusDirectoryList();
+@@ -133,6 +148,12 @@ public final class FocusManager extends FocusDelegate<String> implements FocusHa
+ 
+             if (endPos != RecyclerView.NO_POSITION) {
+                 focusItem(endPos);
++            } else if (isAtListEdge(doc, keyCode)) {
++                // Up from the first row / down from the last row: let the framework move focus
++                // out of the list, onto the chips, breadcrumb and toolbar above it or the pick /
++                // save buttons below it. Otherwise they can't be reached without touch.
++                // SharedInputHandler leaves the key alone because an item has focus.
++                return false;
+             } else if (Shared.isTelevision(doc.itemView.getContext())) {
+                 // On TV, allow D-pad arrows at the edges of the directory list/grid to move
+                 // focus to sibling UI panes (toolbar, sidebar, breadcrumbs, picker footer).
+@@ -153,6 +174,32 @@ public final class FocusManager extends FocusDelegate<String> implements FocusHa
+         return false;
+     }
+ 
++    /**
++     * @return true for D-pad up on an item in the first row, or D-pad down on an item in the last
++     * row, of the whole list (not just of what is laid out).
++     */
++    private boolean isAtListEdge(DocumentHolder doc, int keyCode) {
++        if (!mScope.isValid() || mScope.layout == null) {
++            return false;
++        }
++        final int pos = mScope.view.getChildAdapterPosition(doc.itemView);
++        final int count = mScope.adapter.getItemCount();
++        if (pos == RecyclerView.NO_POSITION || count == 0) {
++            return false;
++        }
++        final int spanCount = mScope.layout.getSpanCount();
++        final GridLayoutManager.SpanSizeLookup spans = mScope.layout.getSpanSizeLookup();
++        final int row = spans.getSpanGroupIndex(pos, spanCount);
++        switch (keyCode) {
++            case KeyEvent.KEYCODE_DPAD_UP:
++                return row == 0;
++            case KeyEvent.KEYCODE_DPAD_DOWN:
++                return row == spans.getSpanGroupIndex(count - 1, spanCount);
++            default:
++                return false;
++        }
++    }
++
+     @Override
+     public void onFocusChange(View v, boolean hasFocus) {
+         // Remember focus events on items.
+@@ -441,39 +488,108 @@ public final class FocusManager extends FocusDelegate<String> implements FocusHa
+         }
+ 
+         final RecyclerView recyclerView = mScope.view;
++
++        // losrock (from GammaOS): collapse/expand the app bar to follow d-pad focus. It otherwise
++        // only reacts to touch scrolling and stays expanded, wasting a big part of the screen.
++        updateAppBarForFocus(pos);
++
+         final RecyclerView.ViewHolder vh = recyclerView.findViewHolderForAdapterPosition(pos);
+ 
+-        // If the item is already in view, focus it; otherwise, scroll to it and focus it.
+         if (vh != null) {
+-            if (vh.itemView.requestFocus() && callback != null) {
+-                callback.onFocus(vh.itemView);
+-            }
++            // losrock (from GammaOS): the item is laid out. Focus it and, if it is not fully
++            // on screen, scroll it in by the exact amount. The phone layout's app bar overlaps
++            // the list (SearchBarScrollingViewBehavior#shouldHeaderOverlapScrollingChild), so the
++            // RecyclerView is taller than what is visible and its own scroll-on-focus treats rows
++            // below the screen edge as visible: d-pad focus walked off the bottom of the list.
++            focusAndReveal(recyclerView, vh.itemView, callback);
+         } else {
+-            // Set a one-time listener to request focus when the scroll has completed.
+-            recyclerView.addOnScrollListener(
+-                    new RecyclerView.OnScrollListener() {
+-                        @Override
+-                        public void onScrollStateChanged(RecyclerView view, int newState) {
+-                            if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+-                                // When scrolling stops, find the item and focus it.
+-                                RecyclerView.ViewHolder vh = view
+-                                        .findViewHolderForAdapterPosition(pos);
+-                                if (vh != null) {
+-                                    if (vh.itemView.requestFocus() && callback != null) {
+-                                        callback.onFocus(vh.itemView);
+-                                    }
+-                                } else {
+-                                    // This might happen in weird corner cases, e.g. if the user is
+-                                    // scrolling while a delete operation is in progress. In that
+-                                    // case, just don't attempt to focus the missing item.
+-                                    Log.w(TAG, "Unable to focus position " + pos + " after scroll");
+-                                }
+-                                view.removeOnScrollListener(this);
+-                            }
+-                        }
+-                    });
+-            recyclerView.smoothScrollToPosition(pos);
++            // Not laid out yet (a big jump such as page down or move to end). Put the row just
++            // below the top padding (on screen), then focus and reveal it after layout.
++            // smoothScrollToPosition would line it up with the RecyclerView's off-screen bottom.
++            mScope.layout.scrollToPositionWithOffset(pos, recyclerView.getPaddingTop());
++            recyclerView.post(() -> {
++                final RecyclerView.ViewHolder settled =
++                        recyclerView.findViewHolderForAdapterPosition(pos);
++                if (settled != null) {
++                    focusAndReveal(recyclerView, settled.itemView, callback);
++                } else {
++                    // e.g. the list changed (a delete) while scrolling.
++                    Log.w(TAG, "Unable to focus position " + pos + " after scroll");
++                }
++            });
++        }
++    }
++
++    /**
++     * losrock (from GammaOS): expands the directory app bar only when focus is on the first row
++     * or the list is too short to scroll, and collapses it otherwise, like touch scrolling does.
++     */
++    private void updateAppBarForFocus(int pos) {
++        final RecyclerView rv = mScope.view;
++        if (rv == null || mScope.layout == null) {
++            return;
++        }
++        final View root = rv.getRootView();
++        final View appBar = root != null ? root.findViewById(getRes(R.id.app_bar)) : null;
++        if (!(appBar instanceof AppBarLayout)) {
++            return;
+         }
++        final int spanCount = mScope.layout.getSpanCount();
++        final boolean atTopRow =
++                mScope.layout.getSpanSizeLookup().getSpanGroupIndex(pos, spanCount) == 0;
++        final boolean listScrolls = rv.canScrollVertically(1) || rv.canScrollVertically(-1);
++        final boolean expand = atTopRow || !listScrolls;
++        if (mAppBarStateKnown && mAppBarExpanded == expand) {
++            return;
++        }
++        mAppBarStateKnown = true;
++        mAppBarExpanded = expand;
++        ((AppBarLayout) appBar).setExpanded(expand, true);
++    }
++
++    /**
++     * Focuses {@code item} and, if it is not fully inside the RecyclerView's on-screen viewport,
++     * scrolls by the minimum amount to reveal it (down: item below the visible bottom; up: item
++     * above the top padding / behind the app bar).
++     */
++    private static void focusAndReveal(RecyclerView rv, View item, @Nullable FocusCallback cb) {
++        if (item.requestFocus() && cb != null) {
++            cb.onFocus(item);
++        }
++        final int delta = revealDelta(rv, item);
++        if (delta != 0) {
++            rv.smoothScrollBy(0, delta);
++        }
++    }
++
++    /**
++     * @return the vertical scroll needed to bring {@code item} fully into the RecyclerView's
++     * on-screen viewport, or 0 if it is already fully visible. The bottom is the real on-screen
++     * bottom (getGlobalVisibleRect), not rv.getHeight(), which overstates the visible area when
++     * the app bar overlaps the list. The top is the RecyclerView's top padding.
++     */
++    private static int revealDelta(RecyclerView rv, View item) {
++        final int viewportTop = rv.getPaddingTop();
++        final int viewportBottom = Math.min(onScreenBottomLocal(rv),
++                rv.getHeight() - rv.getPaddingBottom());
++        if (item.getBottom() > viewportBottom) {
++            return item.getBottom() - viewportBottom;
++        }
++        if (item.getTop() < viewportTop) {
++            return item.getTop() - viewportTop;
++        }
++        return 0;
++    }
++
++    /** @return the RecyclerView's visible bottom edge in its own coordinates. */
++    private static int onScreenBottomLocal(RecyclerView rv) {
++        final Rect visible = new Rect();
++        if (!rv.getGlobalVisibleRect(visible)) {
++            return rv.getHeight();
++        }
++        final int[] loc = new int[2];
++        rv.getLocationOnScreen(loc);
++        return visible.bottom - loc[1];
+     }
+ 
+     /** @return Whether the layout manager is currently in a grid-configuration. */
+@@ -733,6 +849,9 @@ public final class FocusManager extends FocusDelegate<String> implements FocusHa
+         mScope.lastFocusPosition = RecyclerView.NO_POSITION;
+         mScope.mHasFocus = false;
+ 
++        mAppBarStateKnown = false;
++        mAppBarExpanded = true;
++
+         return this;
+     }
+ 
+diff --git a/src/com/android/documentsui/SharedInputHandler.java b/src/com/android/documentsui/SharedInputHandler.java
+index 41919a2..8fda08c 100644
+--- a/src/com/android/documentsui/SharedInputHandler.java
++++ b/src/com/android/documentsui/SharedInputHandler.java
+@@ -17,8 +17,10 @@ package com.android.documentsui;
+ 
+ import static com.android.documentsui.base.SharedMinimal.DEBUG;
+ import static com.android.documentsui.util.FlagUtils.isUseMaterial3FlagEnabled;
++import static com.android.documentsui.util.Material3Config.getRes;
+ 
+ import android.app.Activity;
++import android.os.SystemClock;
+ import android.util.Log;
+ import android.view.KeyEvent;
+ import android.view.View;
+@@ -94,10 +96,49 @@ public class SharedInputHandler {
+                 mSearchKeyboardShortcutExecutor.run();
+                 return true;
+ 
++            // Gamepad controls (losrock, based on GammaOS DocumentsUI changes).
++            // L1: jump between the sidebar (storage list) and the file list.
++            case KeyEvent.KEYCODE_BUTTON_L1:
++                return onSwitchArea();
++
++            // R1: jump back to the file list. (On a file it marks/unmarks it instead: that is
++            // handled by the list's KeyInputHandler before the key gets here.)
++            case KeyEvent.KEYCODE_BUTTON_R1:
++                if (mDrawer.isPresent() && mDrawer.isOpen()) {
++                    mDrawer.setOpen(false);
++                }
++                mFocusManager.focusDirectoryList();
++                return true;
++
++            // L2 / R2: page up / page down in the file list.
++            case KeyEvent.KEYCODE_BUTTON_L2:
++                return sendPageKey(KeyEvent.KEYCODE_PAGE_UP);
++            case KeyEvent.KEYCODE_BUTTON_R2:
++                return sendPageKey(KeyEvent.KEYCODE_PAGE_DOWN);
++
++            // X: search.
++            case KeyEvent.KEYCODE_BUTTON_X:
++                mSearchKeyboardShortcutExecutor.run();
++                return true;
++
++            // Y: new folder, where the toolbar would allow one.
++            case KeyEvent.KEYCODE_BUTTON_Y:
++                if (mActivity instanceof BaseActivity) {
++                    ((BaseActivity) mActivity).showCreateDirectoryDialogFromShortcut();
++                }
++                return true;
++
+             default:
+                 // Instead of duplicating the switch-case in #isNavigationKeyCode, best just to
+                 // leave it here.
+                 if (Events.isNavigationKeyCode(keyCode)) {
++                    if (!isStrayNavigationKey()) {
++                        // Focus is on a real control (sidebar root, toolbar button, search /
++                        // filter chip, breadcrumb, pick / save button...): let the framework move
++                        // focus from there. Without this, D-pad keys could never leave the file
++                        // list, so those controls were unreachable without touch.
++                        return false;
++                    }
+                     if (Shared.isTelevision(mActivity)) {
+                         // On TV, let ViewRootImpl perform normal directional D-pad focus search
+                         // when a view already has focus (e.g. moving across toolbar buttons,
+@@ -118,6 +159,18 @@ public class SharedInputHandler {
+         }
+     }
+ 
++    /**
++     * @return true if nothing useful has focus (no focus, the window itself, or the file list's
++     * RecyclerView rather than one of its items), so a navigation key should be sent to the list.
++     */
++    private boolean isStrayNavigationKey() {
++        final View focus = (mActivity != null) ? mActivity.getCurrentFocus() : null;
++        if (focus == null || focus == mActivity.getWindow().getDecorView()) {
++            return true;
++        }
++        return focus.getId() == getRes(R.id.dir_list);
++    }
++
+     private boolean onTab() {
+         if (!mFeatures.isSystemKeyboardNavigationEnabled()) {
+             // Tab toggles focus on the navigation drawer.
+@@ -131,6 +184,36 @@ public class SharedInputHandler {
+         return false;
+     }
+ 
++    private boolean onSwitchArea() {
++        if (mDrawer.isPresent() && mDrawer.isOpen()) {
++            // Narrow layouts keep the storage list in a drawer: close it, back to the files.
++            mDrawer.setOpen(false);
++            mFocusManager.focusDirectoryList();
++            return true;
++        }
++        // FocusManager#advanceFocusArea goes by where focus really is, so this also works after
++        // the drawer was closed some other way (B, a tap, picking a root).
++        mFocusManager.advanceFocusArea();
++        return true;
++    }
++
++    private boolean sendPageKey(int keyCode) {
++        if (mActivity == null) {
++            return false;
++        }
++        if (!mFocusManager.hasFocusedItem()) {
++            mFocusManager.focusDirectoryList();
++        }
++        final View focus = mActivity.getCurrentFocus();
++        if (focus == null) {
++            return true;
++        }
++        final long now = SystemClock.uptimeMillis();
++        focus.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0));
++        focus.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0));
++        return true;
++    }
++
+     private boolean onDelete() {
+         // An EditText (as used by the PickActivity's SaveFragment) will capture (its KeyEvent
+         // handler returns true) KeyEvent.KEYCODE_DEL events (hitting the backspace key) if the
+diff --git a/src/com/android/documentsui/dirlist/KeyInputHandler.java b/src/com/android/documentsui/dirlist/KeyInputHandler.java
+index c419bef..06216a1 100644
+--- a/src/com/android/documentsui/dirlist/KeyInputHandler.java
++++ b/src/com/android/documentsui/dirlist/KeyInputHandler.java
+@@ -75,6 +75,21 @@ public final class KeyInputHandler extends KeyboardEventListener<ItemDetails<Str
+             }
+         }
+ 
++        // Gamepad R1 on a file: mark / unmark it, so several files can be picked, copied, moved
++        // or deleted without touch or a keyboard (Shift + arrows). Where the item can't be
++        // selected the key goes on to SharedInputHandler (R1 = back to the file list).
++        if (keyCode == KeyEvent.KEYCODE_BUTTON_R1 && details != null
++                && details.getSelectionKey() != null && event.getRepeatCount() == 0) {
++            final String id = details.getSelectionKey();
++            if (mSelectionHelper.isSelected(id)) {
++                return mSelectionHelper.deselect(id);
++            }
++            if (mSelectionPredicate.canSetStateForKey(id, true)) {
++                return mSelectionHelper.select(id);
++            }
++            return false;
++        }
++
+         if (mCallbacks.onFocusItem(details, keyCode, event)) {
+             // Handle range selection adjustments. Extending the selection will adjust the
+             // bounds of the in-progress range selection. Each time an unshifted navigation
+diff --git a/src/com/android/documentsui/files/ActionHandler.java b/src/com/android/documentsui/files/ActionHandler.java
+index 45ffddd..aa96e66 100644
+--- a/src/com/android/documentsui/files/ActionHandler.java
++++ b/src/com/android/documentsui/files/ActionHandler.java
+@@ -653,7 +653,10 @@ public class ActionHandler<T extends FragmentActivity & AbstractActionHandler.Co
+ 
+     @Override
+     protected void launchToDefaultLocation() {
+-        loadHomeDir();
++        // Handheld: start on the SD card when one is mounted.
++        if (!loadSdCardRoot()) {
++            loadHomeDir();
++        }
+     }
+ 
+     @Override
+diff --git a/src/com/android/documentsui/picker/ActionHandler.java b/src/com/android/documentsui/picker/ActionHandler.java
+index e59e11a..d06d3cb 100644
+--- a/src/com/android/documentsui/picker/ActionHandler.java
++++ b/src/com/android/documentsui/picker/ActionHandler.java
+@@ -345,6 +345,11 @@ public class ActionHandler<T extends FragmentActivity & Addons> extends Abstract
+     }
+ 
+     private void loadDefaultLocation() {
++        // Handheld: with no folder remembered for the calling app, start on the SD card when one
++        // is mounted (and fits the request) instead of Recents / internal storage.
++        if (loadSdCardRoot()) {
++            return;
++        }
+         switch (mState.action) {
+             case ACTION_CREATE:
+                 loadHomeDir();
+@@ -475,7 +480,9 @@ public class ActionHandler<T extends FragmentActivity & Addons> extends Abstract
+         Uri result;
+         switch (mState.action) {
+             case ACTION_OPEN_TREE:
+-                mInjector.dialogs.confirmAction(fm, pickTarget, ConfirmFragment.TYPE_OEPN_TREE);
++                // Handheld: the user already chose the folder with "Use this folder", so
++                // skip the extra "Allow access?" dialog. Overwrite confirmation is kept.
++                finishPicking(pickTarget.getTreeDocumentUri());
+                 break;
+             case ACTION_PICK_COPY_DESTINATION:
+                 result = pickTarget.derivedUri;
+diff --git a/src/com/android/documentsui/picker/PickActivity.java b/src/com/android/documentsui/picker/PickActivity.java
+index f4fe0e4..609c12b 100644
+--- a/src/com/android/documentsui/picker/PickActivity.java
++++ b/src/com/android/documentsui/picker/PickActivity.java
+@@ -634,10 +634,44 @@ public class PickActivity extends BaseActivity implements ActionHandler.Addons {
+     @CallSuper
+     @Override
+     public boolean onKeyDown(int keyCode, KeyEvent event) {
++        // Gamepad Start: the picker's main button, if it is showing and enabled.
++        if (keyCode == KeyEvent.KEYCODE_BUTTON_START && event.getRepeatCount() == 0
++                && performPrimaryAction()) {
++            return true;
++        }
+         return mSharedInputHandler.onKeyDown(keyCode, event)
+                 || super.onKeyDown(keyCode, event);
+     }
+ 
++    /**
++     * Presses whichever main button the picker shows: "Use this folder" / Copy / Move here,
++     * Save (create document), or Select (open / get content, once files are marked).
++     *
++     * @return true if a button was pressed.
++     */
++    private boolean performPrimaryAction() {
++        final FragmentManager fm = getSupportFragmentManager();
++        final PickDirectoryFragment pickDir = PickDirectoryFragment.get(fm);
++        if (pickDir != null && pickDir.performPick()) {
++            return true;
++        }
++        final SaveFragment save = SaveFragment.get(fm);
++        if (save != null && save.performSaveFromKey()) {
++            return true;
++        }
++        final PickFilesFragment pickFiles = PickFilesFragment.get(fm);
++        return pickFiles != null && pickFiles.performPick();
++    }
++
++    @Override
++    protected boolean canCreateDirectoryFromShortcut() {
++        // Same rule as the picker's "New folder" menu item.
++        return (mState.action == ACTION_CREATE
++                || mState.action == ACTION_OPEN_TREE
++                || mState.action == ACTION_PICK_COPY_DESTINATION)
++                && canCreateDirectory();
++    }
++
+     @Override
+     public boolean onKeyShortcut(int keyCode, KeyEvent event) {
+         if (isUseMaterial3FlagEnabled()
+diff --git a/src/com/android/documentsui/picker/PickDirectoryFragment.java b/src/com/android/documentsui/picker/PickDirectoryFragment.java
+index 54ce5c3..3014672 100644
+--- a/src/com/android/documentsui/picker/PickDirectoryFragment.java
++++ b/src/com/android/documentsui/picker/PickDirectoryFragment.java
+@@ -171,6 +171,19 @@ public class PickDirectoryFragment extends Fragment {
+         }
+     }
+ 
++    /**
++     * Presses the pick button if it's showing and enabled (gamepad Start).
++     *
++     * @return true if the pick was triggered.
++     */
++    public boolean performPick() {
++        if (mContainer == null || mContainer.getVisibility() != View.VISIBLE
++                || mPick == null || !mPick.isShown() || !mPick.isEnabled()) {
++            return false;
++        }
++        return mPick.performClick();
++    }
++
+     /**
+      * Applies the state of fragment to the view components.
+      */
+diff --git a/src/com/android/documentsui/picker/PickFilesFragment.kt b/src/com/android/documentsui/picker/PickFilesFragment.kt
+index 3ccca35..f2c9d22 100644
+--- a/src/com/android/documentsui/picker/PickFilesFragment.kt
++++ b/src/com/android/documentsui/picker/PickFilesFragment.kt
+@@ -100,6 +100,20 @@ class PickFilesFragment : Fragment() {
+         selectionMgr?.removeResetObserver(resetObserver)
+     }
+ 
++    /**
++     * Presses the pick ("Select") button if it's showing and enabled (gamepad Start), i.e. once
++     * files are marked.
++     *
++     * @return true if the pick was triggered.
++     */
++    fun performPick(): Boolean {
++        val button = pick ?: return false
++        if (!button.isShown || !button.isEnabled) {
++            return false
++        }
++        return button.performClick()
++    }
++
+     /** Enables/disables the pick button based on the state of selection. */
+     private fun togglePickButton() {
+         if (!isUseMaterial3FlagEnabled()) {
+diff --git a/src/com/android/documentsui/picker/SaveFragment.java b/src/com/android/documentsui/picker/SaveFragment.java
+index adb4016..b172248 100644
+--- a/src/com/android/documentsui/picker/SaveFragment.java
++++ b/src/com/android/documentsui/picker/SaveFragment.java
+@@ -230,6 +230,18 @@ public class SaveFragment extends Fragment {
+         }
+     }
+ 
++    /**
++     * Presses Save if it's showing and enabled (gamepad Start).
++     *
++     * @return true if the save was triggered.
++     */
++    public boolean performSaveFromKey() {
++        if (mSave == null || !mSave.isShown() || !mSave.isEnabled()) {
++            return false;
++        }
++        return mSave.performClick();
++    }
++
+     /**
+      * Set given document as target for in-place writing if user hits save
+      * without changing the filename. Can be set to {@code null} if user
+diff --git a/src/com/android/documentsui/sidebar/RecyclerRootsAdapter.kt b/src/com/android/documentsui/sidebar/RecyclerRootsAdapter.kt
+index f94803a..0d11147 100644
+--- a/src/com/android/documentsui/sidebar/RecyclerRootsAdapter.kt
++++ b/src/com/android/documentsui/sidebar/RecyclerRootsAdapter.kt
+@@ -84,7 +84,7 @@ class RecyclerRootsAdapter(
+         holder.itemView.setOnClickListener { v: View -> onClick(item) }
+         holder.itemView.setOnLongClickListener { v: View -> onLongClick(item) }
+         holder.itemView.setOnKeyListener { v: View, keyCode: Int, event: KeyEvent ->
+-            onKey(keyCode, event)
++            onKey(keyCode, event) || keepFocusInList(v, keyCode, event)
+         }
+     }
+ 
+@@ -138,6 +138,30 @@ class RecyclerRootsAdapter(
+         }
+     }
+ 
++    /**
++     * Stops up/down at the ends of the storage list from moving focus out of it (onto the toolbar
++     * or the hidden file list behind the drawer), so a D-pad user doesn't get lost. L1/R1 switch
++     * areas.
++     */
++    private fun keepFocusInList(v: View, keyCode: Int, event: KeyEvent): Boolean {
++        if (event.action != KeyEvent.ACTION_DOWN) {
++            return false
++        }
++        val direction =
++            when (keyCode) {
++                KeyEvent.KEYCODE_DPAD_UP -> View.FOCUS_UP
++                KeyEvent.KEYCODE_DPAD_DOWN -> View.FOCUS_DOWN
++                else -> return false
++            }
++        val list = v.parent as? ViewGroup ?: return false
++        // No target at all: swallow, so focus doesn't jump back to the file list.
++        var next: View = v.focusSearch(direction) ?: return true
++        while (next !== list) {
++            next = next.parent as? View ?: return true // Target is outside the list: swallow.
++        }
++        return false // Target is in the list: let normal focus navigation move there.
++    }
++
+     override fun getItemViewType(position: Int): Int {
+         val item = mItems[position]
+         return when (item) {

@@ -1,0 +1,56 @@
+// AIDL audio HAL (core) for the Powkiddy RGB10 Max 3 Pro.
+//
+// AOSP's default implementation with our own primary module, which routes to the
+// speaker, headphones or HDMI. Effects and r_submix come from AOSP's audio APEX. The
+// Bluetooth audio provider is served here.
+
+package {
+    default_applicable_licenses: ["device_amlogic_common_license"],
+}
+
+cc_binary {
+    name: "android.hardware.audio.service-aidl.g12b",
+    relative_install_path: "hw",
+    vendor: true,
+    defaults: [
+        "aidlaudioservice_defaults",
+        "latest_android_hardware_audio_core_sounddose_ndk_shared",
+        "latest_android_hardware_audio_core_ndk_shared",
+        "latest_android_hardware_bluetooth_audio_ndk_shared",
+        "latest_android_media_audio_common_types_ndk_shared",
+    ],
+    static_libs: [
+        "libaudioserviceexampleimpl",
+    ],
+    shared_libs: [
+        "android.hardware.bluetooth.audio-impl",
+        "libaudio_aidl_conversion_common_ndk",
+        "libaudioroute",
+        "libbluetooth_audio_session_aidl",
+        "liblog",
+        "libmedia_helper",
+        "libstagefright_foundation",
+    ],
+    // core-impl/StreamPrimary.h includes "primary/PrimaryMixer.h", which is
+    // only reachable from the AOSP implementation's own folder.
+    include_dirs: ["hardware/interfaces/audio/aidl/default"],
+    srcs: [
+        "main.cpp",
+        "HdmiAudio.cpp",
+        "Max3ProRouting.cpp",
+        "ModuleMax3Pro.cpp",
+        "StreamOutHdmiDirect.cpp",
+        "StreamOutMax3Pro.cpp",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wthread-safety",
+        "-DBACKEND_NDK",
+    ],
+    init_rc: ["android.hardware.audio.service-aidl.g12b.rc"],
+    // IModule/default, r_submix, bluetooth, IConfig and the effects factory
+    // are declared by the APEX's VINTF fragment; USB audio is added here.
+    vintf_fragments: ["android.hardware.audio.service-aidl.g12b.xml"],
+}

@@ -1,0 +1,121 @@
+# Project: external/v4l2_codec2
+# Group: default
+# Use a recycling graphic pool for ByteBuffer decoder output and reject missing metadata.
+# Decoder input pool: Allow a smaller device-specific compressed-input pool without shrinking explicit larger client requests or changing the generic default.
+
+diff --git a/components/DecodeComponent.cpp b/components/DecodeComponent.cpp
+index 00880d7..8fbf325 100644
+--- a/components/DecodeComponent.cpp
++++ b/components/DecodeComponent.cpp
+@@ -198,7 +198,13 @@ std::unique_ptr<VideoFramePool> DecodeComponent::getVideoFramePool(const ui::Siz
+     auto poolId = mIntfImpl->getBlockPoolId();
+     ALOGI("Using C2BlockPool ID = %" PRIu64 " for allocating output buffers", poolId);
+     std::shared_ptr<C2BlockPool> blockPool;
+-    auto status = GetCodec2BlockPool(poolId, std::move(sharedThis), &blockPool);
++    // ByteBuffer clients select BASIC_GRAPHIC, which has neither buffer-pool
++    // metadata nor recycling. The V4L2 capture queue needs stable, reusable IDs.
++    // Keep the requested graphic allocator but give this decoder a pooled store.
++    auto status = poolId == C2BlockPool::BASIC_GRAPHIC
++            ? CreateCodec2BlockPool(C2PlatformAllocatorStore::GRALLOC,
++                                   std::move(sharedThis), &blockPool)
++            : GetCodec2BlockPool(poolId, std::move(sharedThis), &blockPool);
+     if (status != C2_OK) {
+         ALOGE("Graphic block allocator is invalid: %d", status);
+         reportError(status);
+diff --git a/components/DecodeInterface.cpp b/components/DecodeInterface.cpp
+index db560db..ebbb345 100644
+--- a/components/DecodeInterface.cpp
++++ b/components/DecodeInterface.cpp
+@@ -10,6 +10,7 @@
+ #include <C2PlatformSupport.h>
+ #include <SimpleC2Interface.h>
+ #include <android/hardware/graphics/common/1.0/types.h>
++#include <cutils/properties.h>
+ #include <log/log.h>
+ #include <media/stagefright/foundation/MediaDefs.h>
+ 
+@@ -21,14 +22,19 @@ namespace {
+ 
+ constexpr size_t k1080pArea = 1920 * 1088;
+ constexpr size_t k4KArea = 3840 * 2160;
+-// Input bitstream buffer size for up to 1080p streams.
+-// Set it to 2MB since it is possible for the encoded bitstream to exceed the size of 1MB
+-// when using higher bitrates, like 1Mb/s on slower devices. Also, this brings up compability
+-// with the Chrome browser as it is using 2MB buffer size for a 1080p stream, ref:
+-// https://source.chromium.org/chromium/chromium/src/+/main:media/gpu/gpu_video_encode_accelerator_helpers.cc;l=25
++// Generic input bitstream buffer size for up to 1080p streams. Devices with
++// constrained contiguous heaps may override the default below.
+ constexpr size_t kInputBufferSizeFor1080p = 16 * 1024 * 1024;  // 16MB
+-// Input bitstream buffer size for up to 4k streams.
+-constexpr size_t kInputBufferSizeFor4K = 4 * kInputBufferSizeFor1080p;
++
++size_t inputBufferSizeFor1080p() {
++    // CMA-backed BLOB pools cannot afford the generic 16-MiB minimum per
++    // access unit. A device may lower the default; explicit larger client
++    // requests are preserved by MaxInputBufferSizeCalculator.
++    const int32_t configured = property_get_int32(
++            "ro.vendor.v4l2_codec2.input_buffer_size", kInputBufferSizeFor1080p);
++    return configured >= 1024 * 1024 && configured <= kInputBufferSizeFor1080p
++            ? static_cast<size_t>(configured) : kInputBufferSizeFor1080p;
++}
+ 
+ size_t calculateInputBufferSize(size_t area) {
+     if (area > k4KArea) {
+@@ -37,8 +43,8 @@ size_t calculateInputBufferSize(size_t area) {
+     }
+ 
+     // Enlarge the input buffer for 4k video
+-    if (area > k1080pArea) return kInputBufferSizeFor4K;
+-    return kInputBufferSizeFor1080p;
++    if (area > k1080pArea) return 4 * inputBufferSizeFor1080p();
++    return inputBufferSizeFor1080p();
+ }
+ }  // namespace
+ 
+@@ -330,7 +336,7 @@ DecodeInterface::DecodeInterface(const std::string& name,
+ 
+     addParameter(
+             DefineParam(mMaxInputSize, C2_PARAMKEY_INPUT_MAX_BUFFER_SIZE)
+-                    .withDefault(new C2StreamMaxBufferSizeInfo::input(0u, kInputBufferSizeFor1080p))
++                    .withDefault(new C2StreamMaxBufferSizeInfo::input(0u, inputBufferSizeFor1080p()))
+                     .withFields({
+                             C2F(mMaxInputSize, value).any(),
+                     })
+diff --git a/components/VideoFramePool.cpp b/components/VideoFramePool.cpp
+index ae5cd34..37c3106 100644
+--- a/components/VideoFramePool.cpp
++++ b/components/VideoFramePool.cpp
+@@ -37,7 +37,9 @@ std::optional<uint32_t> VideoFramePool::getBufferIdFromGraphicBlock(C2BlockPool&
+     switch (blockPool.getAllocatorId()) {
+     case V4L2AllocatorId::SECURE_GRAPHIC:
+         FALLTHROUGH;
+-    case C2PlatformAllocatorStore::BUFFERQUEUE: {
++    case C2PlatformAllocatorStore::BUFFERQUEUE:
++    case C2PlatformAllocatorStore::GRALLOC: {
++        // DMA-buf identity also works for AIDL bufferpool2 graphic blocks.
+         auto dmabufId = android::getDmabufId(block.handle()->data[0]);
+         if (!dmabufId) {
+             return std::nullopt;
+@@ -48,7 +50,7 @@ std::optional<uint32_t> VideoFramePool::getBufferIdFromGraphicBlock(C2BlockPool&
+         std::shared_ptr<_C2BlockPoolData> blockPoolData =
+                 _C2BlockFactory::GetGraphicBlockPoolData(block);
+         struct AHardwareBuffer *buf;
+-        if (blockPoolData->getType() != _C2BlockPoolData::TYPE_AHWBUFFER) {
++        if (!blockPoolData || blockPoolData->getType() != _C2BlockPoolData::TYPE_AHWBUFFER) {
+             ALOGE("Blockpool type must be AHardwareBuffer for IGBA.");
+             return std::nullopt;
+         }
+@@ -69,12 +71,10 @@ std::optional<uint32_t> VideoFramePool::getBufferIdFromGraphicBlock(C2BlockPool&
+             return static_cast<uint32_t>(id);
+         }
+     }
+-    case C2PlatformAllocatorStore::GRALLOC:
+-        FALLTHROUGH;
+     case V4L2AllocatorId::SECURE_LINEAR: {
+         std::shared_ptr<_C2BlockPoolData> blockPoolData =
+                 _C2BlockFactory::GetGraphicBlockPoolData(block);
+-        if (blockPoolData->getType() != _C2BlockPoolData::TYPE_BUFFERPOOL) {
++        if (!blockPoolData || blockPoolData->getType() != _C2BlockPoolData::TYPE_BUFFERPOOL) {
+             ALOGE("Obtained C2GraphicBlock is not bufferpool-backed.");
+             return std::nullopt;
+         }

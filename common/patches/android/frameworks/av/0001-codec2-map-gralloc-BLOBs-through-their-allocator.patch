@@ -1,0 +1,29 @@
+# Project: frameworks/av
+# Group: default
+# Codec2 BLOB buffers use gralloc handles even when Ion is disabled.
+# Dispatch their read/write mappings through the owning allocator.
+
+--- a/media/codec2/vndk/C2Buffer.cpp
++++ b/media/codec2/vndk/C2Buffer.cpp
+@@ -1253,7 +1253,9 @@
+     void *base = nullptr;
+     c2_status_t error = C2_OK;
+     C2MemoryUsage usage{C2MemoryUsage::CPU_READ, 0};
+-    if (android::C2HandleIon::IsUsed()) {
++    // BLOB allocations carry gralloc handles, not C2DmaBufAllocator handles.
++    if (android::C2HandleIon::IsUsed() ||
++        C2AllocatorBlob::CheckHandle(mAllocation->handle())) {
+         error = mAllocation->map(
+                 offset, len, usage, nullptr, &base);
+     } else {
+@@ -1282,7 +1284,9 @@
+     void *base = nullptr;
+     c2_status_t error = C2_OK;
+     C2MemoryUsage usage{C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE};
+-    if (android::C2HandleIon::IsUsed()) {
++    // BLOB allocations carry gralloc handles, not C2DmaBufAllocator handles.
++    if (android::C2HandleIon::IsUsed() ||
++        C2AllocatorBlob::CheckHandle(mAllocation->handle())) {
+         error = mAllocation->map(
+                 offset, len, usage, nullptr, &base);
+     } else {

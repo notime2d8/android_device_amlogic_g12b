@@ -1,0 +1,134 @@
+From: Shigeaki Asai <y-asai.0816@docomonet.jp>
+Subject: [PATCH] power: regulator: rk8xx: add RK818 LDO9 support, set vddio_c
+ to 3.3V
+
+Backport of two ODROID-GO Ultra patches from Lakka-LibreELEC
+(ShigeakiAsai/Lakka-LibreELEC 3fc761a6bc16), squashed and rebased on our
+0004 (the eMMC limit sits at the same place in the -u-boot.dtsi).
+
+The RK818 has nine LDOs, but rk818_ldo[] only describes eight, so
+LDO_REG9 indexes past the end of the table: its voltage reads back as
+garbage and it cannot be enabled or set. Unlike LDO1-8, LDO9 is switched
+from the DCDC enable and sleep registers (bit 5), and its voltage
+selector lives in BOOST_LDO9_ON_VSEL/SLP_VSEL with the usual 1.8-3.4V,
+100mV range. Add the table entry and handle LDO9 in the enable and
+suspend enable helpers.
+
+vddio_c (RK818 LDO9) is the vqmmc supply of the microSD card, on the
+RGB10 Max 3 Pro as on the GO Ultra. Linux picks 3.0V for it and U-Boot
+finds it still at 3.0V after a reboot: the card initializes but data
+reads fail. Set it to 3.3V when U-Boot probes the regulator.
+
+Max 3 Pro: U-Boot boots only from the eMMC (0005), so this matters only
+when U-Boot reads the microSD card.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/arch/arm/dts/meson-g12b-odroid-go-ultra-u-boot.dtsi b/arch/arm/dts/meson-g12b-odroid-go-ultra-u-boot.dtsi
+index b9c4016..786e803 100644
+--- a/arch/arm/dts/meson-g12b-odroid-go-ultra-u-boot.dtsi
++++ b/arch/arm/dts/meson-g12b-odroid-go-ultra-u-boot.dtsi
+@@ -23,6 +23,14 @@
+ 	regulator-init-microvolt = <875000>;
+ };
+ 
++/*
++ * vddio_c (RK818 LDO9) supplies the SD card I/O. Linux may leave it at 3.0V
++ * across a reboot, where SD card reads fail in U-Boot; start from 3.3V.
++ */
++&vddio_c {
++	regulator-init-microvolt = <3300000>;
++};
++
+ /*
+  * After a cold boot, U-Boot sometimes cannot use the eMMC in the high speed
+  * mode at 40MHz: the 8-bit bus test fails, it falls back to a 1-bit bus, and
+diff --git a/drivers/power/regulator/rk8xx.c b/drivers/power/regulator/rk8xx.c
+index 88453bb..04d327e 100644
+--- a/drivers/power/regulator/rk8xx.c
++++ b/drivers/power/regulator/rk8xx.c
+@@ -60,6 +60,8 @@
+ #define RK818_BUCK4_VSEL_MASK		0x1f
+ #define RK818_LDO_VSEL_MASK		0x1f
+ #define RK818_LDO3_ON_VSEL_MASK	0xf
++/* LDO9 is switched from REG_DCDC_EN and REG_SLEEP_SET_OFF1 */
++#define RK818_LDO9_EN_MASK		BIT(5)
+ #define RK818_BOOST_ON_VSEL_MASK	0xe0
+ #define RK818_USB_ILIM_SEL_MASK		0x0f
+ #define RK818_USB_CHG_SD_VSEL_MASK	0x70
+@@ -297,6 +299,7 @@ static const struct rk8xx_reg_info rk818_ldo[] = {
+ 	{  800000, 100000, REG_LDO6_ON_VSEL, REG_LDO6_SLP_VSEL, NA, RK818_LDO_VSEL_MASK, },
+ 	{  800000, 100000, REG_LDO7_ON_VSEL, REG_LDO7_SLP_VSEL, NA, RK818_LDO_VSEL_MASK, },
+ 	{ 1800000, 100000, REG_LDO8_ON_VSEL, REG_LDO8_SLP_VSEL, NA, RK818_LDO_VSEL_MASK, },
++	{ 1800000, 100000, REG_BOOST_LDO9_ON_VSEL, REG_BOOST_LDO9_SLP_VSEL, NA, RK818_LDO_VSEL_MASK, },
+ };
+ #endif
+ 
+@@ -695,8 +698,13 @@ static int _ldo_get_enable(struct udevice *pmic, int ldo)
+ 		break;
+ 	case RK808_ID:
+ 	case RK818_ID:
+-		mask = 1 << ldo;
+-		ret = pmic_reg_read(pmic, REG_LDO_EN);
++		if (priv->variant == RK818_ID && ldo == 8) {
++			mask = RK818_LDO9_EN_MASK;
++			ret = pmic_reg_read(pmic, REG_DCDC_EN);
++		} else {
++			mask = 1 << ldo;
++			ret = pmic_reg_read(pmic, REG_LDO_EN);
++		}
+ 		if (ret < 0)
+ 			return ret;
+ 		break;
+@@ -804,8 +812,14 @@ static int _ldo_set_enable(struct udevice *pmic, int ldo, bool enable)
+ 		break;
+ 	case RK808_ID:
+ 	case RK818_ID:
+-		mask = 1 << ldo;
+-		ret = pmic_clrsetbits(pmic, REG_LDO_EN, mask,
++		if (priv->variant == RK818_ID && ldo == 8) {
++			mask = RK818_LDO9_EN_MASK;
++			en_reg = REG_DCDC_EN;
++		} else {
++			mask = 1 << ldo;
++			en_reg = REG_LDO_EN;
++		}
++		ret = pmic_clrsetbits(pmic, en_reg, mask,
+ 				       enable ? mask : 0);
+ 		break;
+ 	case RK809_ID:
+@@ -906,9 +920,15 @@ static int _ldo_set_suspend_enable(struct udevice *pmic, int ldo, bool enable)
+ 		break;
+ 	case RK808_ID:
+ 	case RK818_ID:
+-		mask = 1 << ldo;
+-		ret = pmic_clrsetbits(pmic, REG_SLEEP_SET_OFF2, mask,
+-				      enable ? 0 : mask);
++		if (priv->variant == RK818_ID && ldo == 8) {
++			mask = RK818_LDO9_EN_MASK;
++			ret = pmic_clrsetbits(pmic, REG_SLEEP_SET_OFF1, mask,
++					      enable ? 0 : mask);
++		} else {
++			mask = 1 << ldo;
++			ret = pmic_clrsetbits(pmic, REG_SLEEP_SET_OFF2, mask,
++					      enable ? 0 : mask);
++		}
+ 		break;
+ 	case RK809_ID:
+ 	case RK817_ID:
+@@ -981,8 +1001,13 @@ static int _ldo_get_suspend_enable(struct udevice *pmic, int ldo)
+ 		break;
+ 	case RK808_ID:
+ 	case RK818_ID:
+-		mask = 1 << ldo;
+-		val = pmic_reg_read(pmic, REG_SLEEP_SET_OFF2);
++		if (priv->variant == RK818_ID && ldo == 8) {
++			mask = RK818_LDO9_EN_MASK;
++			val = pmic_reg_read(pmic, REG_SLEEP_SET_OFF1);
++		} else {
++			mask = 1 << ldo;
++			val = pmic_reg_read(pmic, REG_SLEEP_SET_OFF2);
++		}
+ 		if (val < 0)
+ 			return val;
+ 		ret = (val & mask) ? 0 : 1;

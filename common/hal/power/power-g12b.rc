@@ -1,0 +1,19 @@
+# The HAL writes the cpu cgroup clamps (init.rc creates the groups, owned by
+# root) and needs CAP_SYS_NICE to set uclamp.min on other apps' threads
+# (ADPF hint sessions).
+on init
+    chown system system /dev/cpuctl/top-app/cpu.uclamp.min
+    chown system system /dev/cpuctl/top-app/cpu.uclamp.max
+    chown system system /dev/cpuctl/foreground/cpu.uclamp.max
+    chown system system /dev/cpuctl/background/cpu.uclamp.max
+    chmod 0664 /dev/cpuctl/top-app/cpu.uclamp.min
+    chmod 0664 /dev/cpuctl/top-app/cpu.uclamp.max
+    chmod 0664 /dev/cpuctl/foreground/cpu.uclamp.max
+    chmod 0664 /dev/cpuctl/background/cpu.uclamp.max
+
+service vendor.power-g12b /vendor/bin/hw/android.hardware.power-service.g12b
+    class hal
+    user system
+    group system
+    capabilities SYS_NICE
+    priority -20

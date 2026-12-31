@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- RGB10 Max 3 Pro SystemUI values (854x480 landscape) -->
+    <string name="quick_settings_tiles_default" translatable="false">
+        internet,bt,battery,cast,screenrecord
+    </string>
+    <integer name="quick_settings_num_columns">4</integer>
+    <integer name="quick_settings_max_rows">2</integer>
+    <integer name="quick_qs_panel_max_tiles">6</integer>
+    <!-- No telephony -->
+    <bool name="config_showMobileDataIcon">false</bool>
+    <bool name="config_showOpportunisticSatelliteIcon">false</bool>
+    <bool name="config_smart_replies_in_notifications_enabled">false</bool>
+    <!-- No hotspot without built-in Wi-Fi -->
+    <bool name="config_show_wifi_tethering">false</bool>
+    <!-- Keep screen recording within the A311D encoder's comfort zone -->
+    <integer name="config_screenRecorderMaxFramerate">30</integer>
+    <!-- Rotation is locked; hide the rotate icon -->
+    <string-array name="config_statusBarIconsToExclude" translatable="false">
+        <item>@*android:string/status_bar_rotate</item>
+    </string-array>
+
+    <!-- From the Rockchip handheld trees (HandheldSystemUIOverlay / SystemUIFlipOverlay) -->
+    <bool name="config_showWifiIndicatorWhenEnabled">true</bool>
+    <bool name="config_smart_replies_in_notifications_show_in_heads_up">false</bool>
+    <!-- Classic shade: the dual (split notifications / QS) shade is too cramped at 854x480 -->
+    <bool name="dual_shade_enabled">false</bool>
+    <!-- H.264 level 3.1 covers 854x480 at 30 fps for the screen recorder -->
+    <string name="config_screenRecorderAVCProfileLevel" translatable="false">3.1</string>
+</resources>

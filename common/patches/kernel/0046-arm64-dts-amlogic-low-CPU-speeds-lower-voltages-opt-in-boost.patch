@@ -1,0 +1,193 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] arm64: dts: amlogic: odroid-go-ultra: low CPU OPPs, lower voltages, opt-in boost
+
+Add 100, 250, 500 and 666.67 MHz to both clusters and lower the voltages to save battery.
+The A73 rates below 1 GHz need the clk patch before this one, or the board crashes.
+
+Voltages were tested under load on one Max 3 Pro (A311D). Lowest that passed, and what is
+used:
+
+  A53 <=500 MHz   662.5 mV -> 687.5 mV
+  A53 666 MHz     675   mV -> 700   mV
+  A53 1 GHz       700   mV -> 725   mV
+  A73 <=666 MHz   712.5 mV -> 737.5 mV  (712.5 is the RK818 minimum)
+  A73 1 / 1.2 GHz 712.5 mV -> 737.5 / 750 mV
+  A73 1.4-2.2 GHz A311D table - 50 mV -> 762.5 to 987.5 mV
+
+The ODROID-GO Ultra (S922X) gets the same values, not tested on one.
+
+The Max 3 Pro keeps the Go Ultra's faster speeds as boost only, so its normal limits don't
+change.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/arch/arm64/boot/dts/amlogic/meson-g12b-odroid-go-ultra.dts b/arch/arm64/boot/dts/amlogic/meson-g12b-odroid-go-ultra.dts
+index 3749d898c..f78211435 100644
+--- a/arch/arm64/boot/dts/amlogic/meson-g12b-odroid-go-ultra.dts
++++ b/arch/arm64/boot/dts/amlogic/meson-g12b-odroid-go-ultra.dts
+@@ -325,10 +325,31 @@
+ 	clocks = <&clkc CLKID_CPUB_CLK>;
+ };
+ 
++/*
++ * OPPs below 1 GHz, as in the vendor S922X tables. Voltages were tested under
++ * load on one RGB10 Max 3 Pro (A311D) and set above the lowest that passed.
++ * The RK818 can't go below 712.5 mV. Not tested on the Go Ultra (S922X).
++ */
+ /* RK817 only supports 12.5mV steps, round up the values */
+ &cpu_opp_table_0 {
++	opp-100000000 {
++		opp-hz = /bits/ 64 <100000000>;
++		opp-microvolt = <687500>;
++	};
++	opp-250000000 {
++		opp-hz = /bits/ 64 <250000000>;
++		opp-microvolt = <687500>;
++	};
++	opp-500000000 {
++		opp-hz = /bits/ 64 <500000000>;
++		opp-microvolt = <687500>;
++	};
++	opp-666666666 {
++		opp-hz = /bits/ 64 <666666666>;
++		opp-microvolt = <700000>;
++	};
+ 	opp-1000000000 {
+-		opp-microvolt = <737500>;
++		opp-microvolt = <725000>;
+ 	};
+ 	opp-1200000000 {
+ 		opp-microvolt = <737500>;
+@@ -360,45 +381,65 @@
+ 
+ /* RK818 only supports 12.5mV steps, round up the values */
+ &cpub_opp_table_1 {
++	/*
++	 * The rates below 1 GHz need "clk: meson: g12b: move the CPU clusters
++	 * off the parking clock at probe". Without it they crash the board.
++	 */
++	opp-100000000 {
++		opp-hz = /bits/ 64 <100000000>;
++		opp-microvolt = <737500>;
++	};
++	opp-250000000 {
++		opp-hz = /bits/ 64 <250000000>;
++		opp-microvolt = <737500>;
++	};
++	opp-500000000 {
++		opp-hz = /bits/ 64 <500000000>;
++		opp-microvolt = <737500>;
++	};
++	opp-666666666 {
++		opp-hz = /bits/ 64 <666666666>;
++		opp-microvolt = <737500>;
++	};
+ 	opp-1000000000 {
+-		opp-microvolt = <775000>;
++		opp-microvolt = <737500>;
+ 	};
+ 	opp-1200000000 {
+-		opp-microvolt = <775000>;
++		opp-microvolt = <750000>;
+ 	};
+ 	opp-1398000000 {
+-		opp-microvolt = <800000>;
++		opp-microvolt = <762500>;
+ 	};
+ 	opp-1512000000 {
+-		opp-microvolt = <825000>;
++		opp-microvolt = <762500>;
+ 	};
+ 	opp-1608000000 {
+-		opp-microvolt = <862500>;
++		opp-microvolt = <775000>;
+ 	};
+ 	opp-1704000000 {
+-		opp-microvolt = <900000>;
++		opp-microvolt = <800000>;
+ 	};
+ 	opp-1800000000 {
+-		opp-microvolt = <987500>;
++		opp-microvolt = <812500>;
+ 	};
+ 	opp-1908000000 {
+-		opp-microvolt = <1025000>;
++		opp-microvolt = <837500>;
+ 	};
+ 	opp-2016000000 {
+ 		opp-hz = /bits/ 64 <2016000000>;
+-		opp-microvolt = <1025000>;
++		opp-microvolt = <887500>;
+ 	};
+ 	opp-2100000000 {
+ 		opp-hz = /bits/ 64 <2100000000>;
+-		opp-microvolt = <1025000>;
++		opp-microvolt = <937500>;
+ 	};
+ 	opp-2208000000 {
+ 		opp-hz = /bits/ 64 <2208000000>;
+-		opp-microvolt = <1050000>;
++		opp-microvolt = <987500>;
+ 	};
+ 	opp-2304000000 {
+ 		opp-hz = /bits/ 64 <2304000000>;
+-		opp-microvolt = <1050000>;
++		opp-microvolt = <1037500>;
+ 		turbo-mode;
+ 	};
+ 	opp-2400000000 {
+@@ -408,6 +449,7 @@
+ 	};
+ };
+ 
++
+ &i2c_AO {
+ 	status = "okay";
+ 	pinctrl-0 = <&i2c_ao_sck_pins>, <&i2c_ao_sda_pins>;
+@@ -443,7 +485,7 @@
+ 				regulator-name = "vddcpu_a";
+ 				regulator-always-on;
+ 				regulator-boot-on;
+-				regulator-min-microvolt = <775000>;
++				regulator-min-microvolt = <737500>;
+ 				regulator-max-microvolt = <1050000>;
+ 				regulator-ramp-delay = <6001>;
+ 				regulator-state-mem {
+@@ -584,7 +626,7 @@
+ 			vddcpu_b: DCDC_REG2 {
+ 				regulator-always-on;
+ 				regulator-boot-on;
+-				regulator-min-microvolt = <737500>;
++				regulator-min-microvolt = <687500>;
+ 				regulator-max-microvolt = <1050000>;
+ 				regulator-ramp-delay = <6001>;
+ 				regulator-initial-mode = <0x2>;
+diff --git a/arch/arm64/boot/dts/amlogic/meson-g12b-powkiddy-rgb10-max-3-pro.dts b/arch/arm64/boot/dts/amlogic/meson-g12b-powkiddy-rgb10-max-3-pro.dts
+index 140551c17..99ee9afcd 100644
+--- a/arch/arm64/boot/dts/amlogic/meson-g12b-powkiddy-rgb10-max-3-pro.dts
++++ b/arch/arm64/boot/dts/amlogic/meson-g12b-powkiddy-rgb10-max-3-pro.dts
+@@ -198,14 +198,15 @@
+ 			opp-hz = /bits/ 64 <1800000000>;
+ 			opp-microvolt = <987500>;
+ 		};
+-		/delete-node/ opp-1896000000;
+-		/delete-node/ opp-1992000000;
+-		/delete-node/ opp-2016000000;
+-	};
+ 
+-	opp-table-1 {
+-		/delete-node/ opp-2304000000;
+-		/delete-node/ opp-2400000000;
++		/* Keep the Max 3 Pro's 1.8 GHz default ceiling. */
++		opp-1896000000 {
++			turbo-mode;
++		};
++
++		opp-1992000000 {
++			turbo-mode;
++		};
+ 	};
+ 
+ 	/*

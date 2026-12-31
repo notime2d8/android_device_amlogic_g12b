@@ -1,0 +1,39 @@
+From: max3pro <max3pro@localhost>
+Subject: [PATCH] mali: devfreq: step up above 40 % load instead of 90 %
+
+simple_ondemand stays the governor, but with its default thresholds
+(up above 90 %, down below 85 %) the GPU sat at the lowest OPP (125 MHz)
+at 55 % load while scrolling with an HDMI mirror. Use 40 / 10, as
+Rockchip does for Mali devfreq.
+---
+diff --git a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.c b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.c
+--- a/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.c
++++ b/drivers/gpu/arm/midgard/backend/gpu/mali_kbase_devfreq.c
+@@ -599,6 +599,17 @@
+ 	destroy_workqueue(workq);
+ }
+ 
++/*
++ * simple_ondemand with its defaults (step up above 90 % load, down below
++ * 85 %) keeps a UI that needs 55 % of the lowest OPP there and reacts late
++ * to a game starting. Step up above 40 % and down below 30 %, the values
++ * Rockchip uses for Mali devfreq.
++ */
++static struct devfreq_simple_ondemand_data kbase_devfreq_ondemand_data = {
++	.upthreshold = 40,
++	.downdifferential = 10,
++};
++
+ int kbase_devfreq_init(struct kbase_device *kbdev)
+ {
+ 	struct devfreq_dev_profile *dp;
+@@ -646,7 +657,8 @@
+ 	if (err)
+ 		goto init_core_mask_table_failed;
+ 
+-	kbdev->devfreq = devfreq_add_device(kbdev->dev, dp, "simple_ondemand", NULL);
++	kbdev->devfreq = devfreq_add_device(kbdev->dev, dp, "simple_ondemand",
++					   &kbase_devfreq_ondemand_data);
+ 	if (IS_ERR(kbdev->devfreq)) {
+ 		err = PTR_ERR(kbdev->devfreq);
+ 		kbdev->devfreq = NULL;

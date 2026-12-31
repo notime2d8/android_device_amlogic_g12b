@@ -1,0 +1,5 @@
+# persist.sys.max3pro.*: Handheld Settings (DeviceSettings, system_app) sets
+# CPU/GPU tuning, the RAM extension size and the right-stick mouse settings;
+# init.g12b.handheld.rc (vendor_init) and joyMouse (vendor) read them.
+# Defined in system_ext public policy so vendor policy can grant the reads.
+system_public_prop(max3pro_handheld_prop)

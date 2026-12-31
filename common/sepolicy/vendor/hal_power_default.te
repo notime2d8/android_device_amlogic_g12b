@@ -1,0 +1,9 @@
+#============= hal_power_default ==============
+# Power HAL (hal/power): cpu cgroup clamps (/dev/cpuctl/*/cpu.uclamp.*)
+allow hal_power_default cgroup:dir r_dir_perms;
+allow hal_power_default cgroup:file rw_file_perms;
+
+# uclamp.min on the threads of ADPF hint sessions (apps, HWUI,
+# SurfaceFlinger, system_server)
+allow hal_power_default self:global_capability_class_set sys_nice;
+allow hal_power_default { appdomain surfaceflinger system_server }:process setsched;

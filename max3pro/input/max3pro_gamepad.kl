@@ -1,0 +1,51 @@
+#
+# Built-in controls of the Powkiddy RGB10 Max 3 Pro: odroid-gou-joypad
+# driver, input device "GO-Ultra Gamepad" (vendor 0000, product 1000).
+# Codes are the ones the kernel DT sends:
+#   meson-g12b-odroid-go-ultra.dts (gou_joypad) with the overrides in
+#   meson-g12b-powkiddy-rgb10-max-3-pro.dts (sw12/sw13 = L3/R3, sw14 = Back).
+#
+# The DT codes follow the printed labels, not the position: the button
+# printed "A" (right, Nintendo layout) sends BTN_A and is Android's
+# BUTTON_A (confirm). The same goes for B, X and Y.
+#
+
+# D-pad (the DT sends arrow keys, not BTN_DPAD_*)
+key 103   DPAD_UP
+key 108   DPAD_DOWN
+key 105   DPAD_LEFT
+key 106   DPAD_RIGHT
+
+# Face buttons
+key 304   BUTTON_A
+key 305   BUTTON_B
+key 307   BUTTON_X
+key 308   BUTTON_Y
+
+# Shoulders and triggers (digital)
+key 310   BUTTON_L1
+key 311   BUTTON_R1
+key 312   BUTTON_L2
+key 313   BUTTON_R2
+
+# Select / Start
+key 314   BUTTON_SELECT
+key 315   BUTTON_START
+
+# Stick clicks (L3 + R3 together toggles joyMouse)
+key 317   BUTTON_THUMBL
+key 318   BUTTON_THUMBR
+
+# Home and Back keys below the sticks
+key 172   HOME
+key 158   BACK
+
+# Left stick
+axis 0x00 X  flat 32
+axis 0x01 Y  flat 32
+# Right stick: the driver reports it on ABS_Z / ABS_RZ
+axis 0x02 Z  flat 32
+axis 0x05 RZ flat 32
+# 6.18 kernel (rocknix-joypad): the right stick is ABS_RX/ABS_RY
+axis 0x03 Z  flat 32
+axis 0x04 RZ flat 32

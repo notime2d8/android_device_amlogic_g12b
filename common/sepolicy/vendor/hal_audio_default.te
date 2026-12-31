@@ -1,0 +1,11 @@
+# The audio HAL discovers the built-in codec and HDMI ALSA cards by name.
+# Handheld Settings' low-latency audio switch
+# (persist.sys.max3pro.audio.low_latency), read when an output opens.
+get_prop(hal_audio_default, max3pro_handheld_prop)
+
+# The HAL's memfd-backed FMQs (sys.use_memfd=true, no ashmem) would otherwise
+# carry the generic tmpfs label; give them their own type and let
+# audioserver map them.
+type hal_audio_default_tmpfs, file_type;
+tmpfs_domain(hal_audio_default)
+allow audioserver hal_audio_default_tmpfs:file { getattr map read write };

@@ -1,0 +1,36 @@
+# Project: system/core
+# Group: perf
+# Label: ueventd skips uevents that carry a modalias (bus devices without /dev nodes; module loading is unaffected) and firmware add events (handled by the firmware loader); statsd is not started (losrock). Not taken from the same losrock patch: SELinux forced permissive in init (the cmdline already makes it permissive), BoringSSL self-test services removed, keymaster earlyBootEnded skipped, vdc checkpoint in background, f2fs cp_interval.
+# Source: losrock patches (Miyoo Flip), rebased onto los17
+#
+diff --git a/init/devices.cpp b/init/devices.cpp
+index e27de64..4e64208 100644
+--- a/init/devices.cpp
++++ b/init/devices.cpp
+@@ -774,6 +774,12 @@ void DeviceHandler::HandleBindInternal(std::string driver_name, std::string acti
+ }
+ 
+ void DeviceHandler::HandleUevent(const Uevent& uevent) {
++    // losrock: uevents with a modalias belong to bus devices (platform, USB interfaces, i2c,
++    // ...) that make no /dev node; ModaliasHandler still loads their modules. Firmware "add"
++    // events are served by FirmwareHandler. Skipping both here saves ueventd work at coldboot.
++    if (!uevent.modalias.empty()) return;
++    if (uevent.subsystem == "firmware" && uevent.action == "add") return;
++
+     if (uevent.action == "add" || uevent.action == "change" || uevent.action == "bind" ||
+         uevent.action == "online") {
+         FixupSysPermissions(uevent.path, uevent.subsystem);
+diff --git a/rootdir/init.rc b/rootdir/init.rc
+index 56024b9..11ab659 100644
+--- a/rootdir/init.rc
++++ b/rootdir/init.rc
+@@ -1134,7 +1134,8 @@ on property:vold.checkpoint_committed=1
+ # to start-zygote in device's init.rc to unblock zygote start.
+ on zygote-start
+     wait_for_prop odsign.verification.done 1
+-    start statsd
++    # losrock: statsd (metrics collection) not started on this handheld
++    #start statsd
+     start zygote
+     start zygote_secondary
+ 

@@ -1,0 +1,12 @@
+// Stub for the com.google.android.setupwizard.partner provider. See
+// src/SetupPartnerProvider.java for why it exists.
+android_app {
+    name: "StubSetupPartner",
+    srcs: ["src/**/*.java"],
+    sdk_version: "current",
+    product_specific: true,
+    certificate: "platform",
+    optimize: {
+        enabled: false,
+    },
+}

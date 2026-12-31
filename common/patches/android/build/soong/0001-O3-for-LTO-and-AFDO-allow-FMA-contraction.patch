@@ -1,0 +1,86 @@
+# Project: build/soong
+# Group: perf
+# Label: -O3 / --lto-O3 for LTO and AFDO modules, FMA contraction allowed (losrock). Not taken: armv8.2 flags (A311D is armv8.0), -DANDROID_12, soong-llvm22 plugin, fsgen off
+# Source: losrock patches (Miyoo Flip), trimmed to the parts that fit the Max 3 Pro
+# Files:
+#   cc/afdo.go
+#   cc/config/global.go
+#   cc/lto.go
+#
+
+diff --git a/cc/afdo.go b/cc/afdo.go
+index 0b90af7..713f66d 100644
+--- a/cc/afdo.go
++++ b/cc/afdo.go
+@@ -100,6 +100,10 @@ func (afdo *afdo) flags(ctx ModuleContext, flags Flags) Flags {
+ 		// TODO(b/266595187): Remove the following feature once it is enabled in LLVM by default.
+ 		flags.Local.CFlags = append([]string{"-mllvm", "-improved-fs-discriminator=true"}, flags.Local.CFlags...)
+ 		flags.Local.LdFlags = append([]string{"-Wl,-mllvm,-improved-fs-discriminator=true"}, flags.Local.LdFlags...)
++		// Given AFDO'd modules are performance sensitive, further optimize them
++		flags.Local.CFlags = append([]string{"-O3"}, flags.Local.CFlags...)
++		flags.Local.LdFlags = append([]string{"-Wl,-O3"}, flags.Local.LdFlags...)
++		flags.Local.LdFlags = append([]string{"-Wl,--lto-O3"}, flags.Local.LdFlags...)
+ 	}
+ 	if fdoProfileInfo, ok := getFdoProfileInfoFromDep(ctx); ok && fdoProfileInfo.Path != nil {
+ 		fdoProfilePath := fdoProfileInfo.Path.String()
+diff --git a/cc/config/global.go b/cc/config/global.go
+index 2188687..5d73b4e 100644
+--- a/cc/config/global.go
++++ b/cc/config/global.go
+@@ -135,9 +135,6 @@ var (
+ 		// color codes if it is not running in a terminal.
+ 		"-fcolor-diagnostics",
+ 
+-		// Turn off FMA which got enabled by default in clang-r445002 (http://b/218805949)
+-		"-ffp-contract=off",
+-
+ 		// Google C++ style does not allow exceptions, turn them off by default.
+ 		"-fno-exceptions",
+ 
+diff --git a/cc/lto.go b/cc/lto.go
+index d4de098..e6d825b 100644
+--- a/cc/lto.go
++++ b/cc/lto.go
+@@ -57,6 +57,7 @@ type LTOProperties struct {
+ 
+ 	// Use --lto-O0 flag.
+ 	Lto_O0 *bool
++	Lto_Instr100 *bool
+ }
+ 
+ type lto struct {
+@@ -107,11 +108,15 @@ func (lto *lto) flags(ctx ModuleContext, flags Flags) Flags {
+ 	}
+ 	if lto.Properties.LtoEnabled {
+ 		ltoCFlags := []string{"-flto=thin", "-fsplit-lto-unit"}
++		var ltoCOnlyFlags []string
+ 		var ltoLdFlags []string
+ 
+ 		// Do not perform costly LTO optimizations for Eng builds.
+ 		if Bool(lto.Properties.Lto_O0) || ctx.Config().Eng() {
+ 			ltoLdFlags = append(ltoLdFlags, "-Wl,--lto-O0")
++		} else {
++			ltoLdFlags = append(ltoLdFlags,"-Wl,--lto-O3")
++			ltoCOnlyFlags = append(ltoCOnlyFlags, "-O3")
+ 		}
+ 
+ 		if Bool(lto.Properties.Whole_program_vtables) {
+@@ -133,8 +138,8 @@ func (lto *lto) flags(ctx ModuleContext, flags Flags) Flags {
+ 
+ 		// Reduce the inlining threshold for a better balance of binary size and
+ 		// performance.
+-		if !ctx.Darwin() {
+-			if ctx.isAfdoCompile(ctx) {
++		if !ctx.Darwin() && !Bool(lto.Properties.Lto_Instr100) {
++			if ctx.isAfdoCompile(ctx) || lto.ThinLTO() {
+ 				ltoLdFlags = append(ltoLdFlags, "-Wl,-plugin-opt,-import-instr-limit=40")
+ 			} else {
+ 				ltoLdFlags = append(ltoLdFlags, "-Wl,-plugin-opt,-import-instr-limit=5")
+@@ -159,6 +164,7 @@ func (lto *lto) flags(ctx ModuleContext, flags Flags) Flags {
+ 		flags.Local.AsFlags = append(flags.Local.AsFlags, ltoCFlags...)
+ 		flags.Local.LdFlags = append(flags.Local.LdFlags, ltoCFlags...)
+ 		flags.Local.LdFlags = append(flags.Local.LdFlags, ltoLdFlags...)
++		flags.Local.CFlags = append(flags.Local.CFlags, ltoCOnlyFlags...)
+ 	}
+ 	return flags
+ }

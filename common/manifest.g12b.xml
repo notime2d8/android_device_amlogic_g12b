@@ -1,0 +1,7 @@
+<!--
+    target-level 7 is the only level that Android 17 supports and that accepts the
+    HIDL mapper 4.0 the Arm r51p0 driver needs. The other HALs have their own
+    VINTF fragments.
+-->
+<manifest version="1.0" type="device" target-level="7">
+</manifest>

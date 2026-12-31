@@ -1,0 +1,65 @@
+# Project: frameworks/native
+# Group: perf
+# Label: RenderEngine skips the GPU fence wait when the fence already signaled; built-in gamepad keys follow the focused display and are not rotated; mouse right-click = secondary (losrock). Rockchip AFBC changes not taken
+# Source: losrock patches (Miyoo Flip), trimmed to the parts that fit the Max 3 Pro
+# Files:
+#   libs/renderengine/skia/SkiaRenderEngine.cpp
+#   services/inputflinger/reader/mapper/KeyboardInputMapper.cpp
+#   services/inputflinger/reader/mapper/accumulator/CursorButtonAccumulator.cpp
+#
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.cpp b/libs/renderengine/skia/SkiaRenderEngine.cpp
+index daa0ecc..ddca6e7 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.cpp
++++ b/libs/renderengine/skia/SkiaRenderEngine.cpp
+@@ -1159,7 +1159,11 @@ void SkiaRenderEngine::drawLayersInternal(
+ 
+             // if the layer's buffer has a fence, then we must respect the fence prior to using
+             // the buffer.
+-            if (layer.source.buffer.fence != nullptr) {
++            // Rockchip RK-OPT: skip the GPU-side wait (an EGL/Vulkan sync object
++            // per layer per frame) when the buffer's fence has already signaled,
++            // which it usually has by composition time.
++            if (layer.source.buffer.fence != nullptr &&
++                layer.source.buffer.fence->getStatus() != Fence::Status::Signaled) {
+                 waitFence(context, layer.source.buffer.fence->get());
+             }
+ 
+diff --git a/services/inputflinger/reader/mapper/KeyboardInputMapper.cpp b/services/inputflinger/reader/mapper/KeyboardInputMapper.cpp
+index 4100c3b..3239cf8 100644
+--- a/services/inputflinger/reader/mapper/KeyboardInputMapper.cpp
++++ b/services/inputflinger/reader/mapper/KeyboardInputMapper.cpp
+@@ -238,8 +238,13 @@ bool KeyboardInputMapper::updateKeyboardLayoutOverlay() {
+ 
+ void KeyboardInputMapper::configureParameters() {
+     const PropertyMap& config = getDeviceContext().getConfiguration();
++    // losrock (from GammaOS): a built-in game controller is not tied to a display. With
++    // orientationAware its keys go to the internal display only (while its sticks and hat follow
++    // the focused display), so on HDMI the buttons and d-pad could reach different windows; its
++    // d-pad keys were also rotated with the screen. An .idc file can still set it.
++    const bool gamepad = getDeviceContext().getDeviceClasses().test(InputDeviceClass::GAMEPAD);
+     mParameters.orientationAware = config.getBool("keyboard.orientationAware").value_or(
+-            !getDeviceContext().isExternal());
++            !getDeviceContext().isExternal() && !gamepad);
+     mParameters.handlesKeyRepeat = config.getBool("keyboard.handlesKeyRepeat").value_or(false);
+     mParameters.doNotWakeByDefault = config.getBool("keyboard.doNotWakeByDefault").value_or(false);
+ }
+diff --git a/services/inputflinger/reader/mapper/accumulator/CursorButtonAccumulator.cpp b/services/inputflinger/reader/mapper/accumulator/CursorButtonAccumulator.cpp
+index 456562c..63206e4 100644
+--- a/services/inputflinger/reader/mapper/accumulator/CursorButtonAccumulator.cpp
++++ b/services/inputflinger/reader/mapper/accumulator/CursorButtonAccumulator.cpp
+@@ -90,13 +90,13 @@ uint32_t CursorButtonAccumulator::getButtonState() const {
+     }
+     if (mBtnRight) {
+         result |= mSwapLeftRightButtons ? AMOTION_EVENT_BUTTON_PRIMARY
+-                                        : AMOTION_EVENT_BUTTON_SECONDARY;
++                                        : AMOTION_EVENT_BUTTON_BACK;
+     }
+     if (mBtnMiddle) {
+         result |= AMOTION_EVENT_BUTTON_TERTIARY;
+     }
+     if (mBtnBack || mBtnSide) {
+-        result |= AMOTION_EVENT_BUTTON_BACK;
++        result |= AMOTION_EVENT_BUTTON_SECONDARY;
+     }
+     if (mBtnForward || mBtnExtra) {
+         result |= AMOTION_EVENT_BUTTON_FORWARD;

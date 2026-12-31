@@ -1,0 +1,176 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] drm/meson: writeback: capture into Android's RGBA buffers
+
+Android's composer uses RGBA_8888 buffers (ABGR8888), which the writeback connector refused.
+Accept XBGR8888 and ABGR8888.
+
+Fill the alpha byte instead of copying it, honour the framebuffer offset, fail the job for a
+disabled or AFBC plane, and refuse a job on an inactive CRTC. Only the primary plane is
+captured.
+
+A capture queued together with the commit that turns OSD1 on ran before the plane was active
+and failed. Keep the job for up to four more vsyncs while OSD1 is off.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/drivers/gpu/drm/meson/meson_writeback.c b/drivers/gpu/drm/meson/meson_writeback.c
+index 5262f5e74..c8150e62d 100644
+--- a/drivers/gpu/drm/meson/meson_writeback.c
++++ b/drivers/gpu/drm/meson/meson_writeback.c
+@@ -10,6 +10,11 @@
+  * HDMI/VPU gap review; no genuine post-blend capture source was found to
+  * switch to.
+  *
++ * The capture is opaque: the display does not show the primary plane's
++ * alpha, so the alpha byte of an ARGB/ABGR writeback buffer is filled, not
++ * copied. An AFBC primary plane cannot be captured (GE2D reads linear
++ * buffers only); such a job completes with -EINVAL.
++ *
+  * Copyright (C) 2025 Libre Computer
+  */
+ 
+@@ -38,6 +43,9 @@
+ static const u32 meson_wb_formats[] = {
+ 	DRM_FORMAT_XRGB8888,
+ 	DRM_FORMAT_ARGB8888,
++	/* Android's RGBX_8888 / RGBA_8888, what a composer reads back into */
++	DRM_FORMAT_XBGR8888,
++	DRM_FORMAT_ABGR8888,
+ };
+ 
+ /*
+@@ -58,6 +66,9 @@ static const u32 meson_wb_formats[] = {
+  * meson_wb_blit_work() to run the actual (sleeping) GE2D call and signal
+  * completion.
+  */
++/* vsyncs a writeback job waits for a disabled OSD1 before it fails */
++#define MESON_WB_OSD1_OFF_WAITS	4
++
+ struct meson_wb_pending_job {
+ 	struct list_head node;
+ 	struct drm_writeback_connector *wb_conn;
+@@ -73,6 +84,8 @@ struct meson_wb_pending_job {
+ 	 */
+ 	bool src_ready;
+ 	bool src_fmt_supported;
++	/* vsyncs this job has waited for OSD1 to come on, see below */
++	unsigned int osd1_off_waits;
+ 	dma_addr_t src_addr;
+ 	u32 src_w, src_h, src_stride;
+ 	enum meson_ge2d_fmt src_fmt;
+@@ -94,21 +107,24 @@ struct meson_wb_connector {
+  * #22 fix (Option A -- see meson_wb_atomic_commit()): map the OSD1 plane's
+  * ACTUAL live DRM format to the meson_ge2d kernel API's format enum,
+  * instead of hardcoding GE2D_FMT_XRGB8888 for every source pixel layout.
+- * Only the three formats meson-ge2d.h can represent with the correct
+- * channel order/depth are mapped; meson_ge2d_fmt has no distinct
+- * enumerator for the byte-swapped BGR variants, the alpha-first RGBA/BGRA
+- * variants, or RGB565's different bit depth that OSD1 also advertises
+- * (supported_drm_formats[] in meson_plane.c), so those report
+- * "unsupported" rather than being silently reinterpreted as XRGB8888.
++ * Only the formats meson-ge2d.h can represent with the correct channel
++ * order/depth are mapped; the alpha-first RGBA/BGRA variants and RGB565
++ * that OSD1 also advertises (supported_drm_formats[] in meson_plane.c)
++ * report "unsupported" rather than being silently reinterpreted.
++ *
++ * The source is always read as its X variant, so the engine fills the
++ * destination alpha instead of copying the plane's.
+  */
+ static bool meson_wb_ge2d_src_fmt(u32 drm_fmt, enum meson_ge2d_fmt *out)
+ {
+ 	switch (drm_fmt) {
+ 	case DRM_FORMAT_XRGB8888:
++	case DRM_FORMAT_ARGB8888:
+ 		*out = GE2D_FMT_XRGB8888;
+ 		return true;
+-	case DRM_FORMAT_ARGB8888:
+-		*out = GE2D_FMT_ARGB8888;
++	case DRM_FORMAT_XBGR8888:
++	case DRM_FORMAT_ABGR8888:
++		*out = GE2D_FMT_XBGR8888;
+ 		return true;
+ 	case DRM_FORMAT_RGB888:
+ 		*out = GE2D_FMT_RGB888;
+@@ -118,6 +134,21 @@ static bool meson_wb_ge2d_src_fmt(u32 drm_fmt, enum meson_ge2d_fmt *out)
+ 	}
+ }
+ 
++/* Writeback target formats: exactly meson_wb_formats[]. */
++static enum meson_ge2d_fmt meson_wb_ge2d_dst_fmt(u32 drm_fmt)
++{
++	switch (drm_fmt) {
++	case DRM_FORMAT_ARGB8888:
++		return GE2D_FMT_ARGB8888;
++	case DRM_FORMAT_XBGR8888:
++		return GE2D_FMT_XBGR8888;
++	case DRM_FORMAT_ABGR8888:
++		return GE2D_FMT_ABGR8888;
++	default:
++		return GE2D_FMT_XRGB8888;
++	}
++}
++
+ static const struct drm_connector_funcs meson_wb_connector_funcs = {
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+ 	.destroy = drm_connector_cleanup,
+@@ -144,6 +175,14 @@ static int meson_wb_atomic_check(struct drm_connector *connector,
+ 	crtc_state = drm_atomic_get_new_crtc_state(state, conn_state->crtc);
+ 	fb = conn_state->writeback_job->fb;
+ 
++	/*
++	 * The capture is started from the vsync interrupt: without a running
++	 * CRTC the job, and the out-fence userspace waits on, would never
++	 * complete.
++	 */
++	if (!crtc_state->active)
++		return -EINVAL;
++
+ 	/* Writeback FB must match display mode dimensions */
+ 	if (fb->width != crtc_state->mode.hdisplay ||
+ 	    fb->height != crtc_state->mode.vdisplay)
+@@ -177,7 +216,7 @@ static int meson_wb_prepare_job(struct drm_writeback_connector *wb_connector,
+ 		return -EINVAL;
+ 
+ 	/* Store DMA address for use in commit */
+-	job->priv = (void *)(uintptr_t)gem->dma_addr;
++	job->priv = (void *)(uintptr_t)(gem->dma_addr + job->fb->offsets[0]);
+ 
+ 	return 0;
+ }
+@@ -247,8 +286,7 @@ static void meson_wb_atomic_commit(struct drm_connector *connector,
+ 	pjob->dst_w = fb->width;
+ 	pjob->dst_h = fb->height;
+ 	pjob->dst_stride = fb->pitches[0];
+-	pjob->dst_fmt = (fb->format->format == DRM_FORMAT_ARGB8888) ?
+-			 GE2D_FMT_ARGB8888 : GE2D_FMT_XRGB8888;
++	pjob->dst_fmt = meson_wb_ge2d_dst_fmt(fb->format->format);
+ 
+ 	spin_lock_irqsave(&mwb->lock, flags);
+ 	list_add_tail(&pjob->node, &mwb->pending_jobs);
+@@ -344,11 +382,24 @@ void meson_writeback_vsync_latched(struct meson_drm *priv)
+ 		if (iter->src_ready)
+ 			continue;
+ 
++		/*
++		 * The job is queued before the same commit's plane update
++		 * reaches this IRQ. If OSD1 was off until then, wait a few
++		 * vsyncs instead of failing. A plane that stays off still
++		 * fails.
++		 */
++		if (!priv->viu.osd1_enabled &&
++		    iter->osd1_off_waits < MESON_WB_OSD1_OFF_WAITS) {
++			iter->osd1_off_waits++;
++			continue;
++		}
++
+ 		iter->src_addr = priv->viu.osd1_addr;
+ 		iter->src_stride = priv->viu.osd1_stride;
+ 		iter->src_w = priv->viu.osd1_width;
+ 		iter->src_h = priv->viu.osd1_height;
+ 		iter->src_fmt_supported = osd1_fb &&
++			priv->viu.osd1_enabled && !priv->viu.osd1_afbcd &&
+ 			meson_wb_ge2d_src_fmt(osd1_fb->format->format,
+ 					      &iter->src_fmt);
+ 		iter->src_ready = true;

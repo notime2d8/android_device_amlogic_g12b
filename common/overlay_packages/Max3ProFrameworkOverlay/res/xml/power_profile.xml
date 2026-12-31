@@ -1,0 +1,127 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     Power profile. All values are ESTIMATES, in mA at the battery (3.8 V) unless noted.
+     To measure: adb shell cat /sys/class/power_supply/battery/current_now   (uA)
+-->
+<device name="Android">
+    <item name="none">0</item>
+
+    <!-- ===== Display ===== -->
+    <!-- Panel (ST7701 MIPI-DSI) + VPU/DSI pipeline at minimum brightness,
+         over screen-off. -->
+    <item name="screen.on.display0">50</item>
+    <!-- Extra over screen.on.display0 at maximum backlight (5" LED
+         backlight, roughly 0.5 W). -->
+    <item name="screen.full.display0">150</item>
+
+    <!-- ===== Media ===== -->
+    <!-- No audio DSP: decoding is counted as CPU. This is the RK817 codec
+         and the speaker amplifier while audio is playing. -->
+    <item name="audio">30</item>
+    <!-- Amlogic hardware video decoder (vdec) while decoding, excluding CPU. -->
+    <item name="video">60</item>
+
+    <!-- ===== CPU: two clusters =====
+         cluster0 = cpu0-1, Cortex-A53 (cpufreq policy0)
+         cluster1 = cpu2-5, Cortex-A73 (cpufreq policy2)
+
+         cpu.core_speeds.clusterN MUST list the frequencies in
+         /sys/devices/system/cpu/cpufreq/policy{0,2}/scaling_available_frequencies
+         in the same order, and cpu.core_power.clusterN needs as many entries. -->
+    <array name="cpu.clusters.cores">
+        <value>2</value>
+        <value>4</value>
+    </array>
+
+    <array name="cpu.core_speeds.cluster0">
+        <value>1000000</value>
+        <value>1200000</value>
+        <value>1398000</value>
+        <value>1512000</value>
+        <value>1608000</value>
+        <value>1704000</value>
+        <value>1800000</value>
+    </array>
+
+    <!-- Extra current per running A53 core at each speed above. -->
+    <array name="cpu.core_power.cluster0">
+        <value>12</value>   <!-- 1000 MHz @ 737.5 mV -->
+        <value>14</value>   <!-- 1200 MHz @ 737.5 mV -->
+        <value>17</value>   <!-- 1398 MHz @ 762.5 mV -->
+        <value>20</value>   <!-- 1512 MHz @ 800 mV -->
+        <value>24</value>   <!-- 1608 MHz @ 837.5 mV -->
+        <value>27</value>   <!-- 1704 MHz @ 862.5 mV -->
+        <value>37</value>   <!-- 1800 MHz @ 987.5 mV -->
+    </array>
+
+    <array name="cpu.core_speeds.cluster1">
+        <value>1000000</value>
+        <value>1200000</value>
+        <value>1398000</value>
+        <value>1512000</value>
+        <value>1608000</value>
+        <value>1704000</value>
+        <value>1800000</value>
+        <value>1908000</value>
+        <value>2016000</value>
+        <value>2100000</value>
+        <value>2208000</value>
+    </array>
+
+    <!-- Extra current per running A73 core at each speed above. -->
+    <array name="cpu.core_power.cluster1">
+        <value>50</value>   <!-- 1000 MHz @ 775 mV -->
+        <value>60</value>   <!-- 1200 MHz @ 775 mV -->
+        <value>74</value>   <!-- 1398 MHz @ 800 mV -->
+        <value>85</value>   <!-- 1512 MHz @ 825 mV -->
+        <value>99</value>   <!-- 1608 MHz @ 862.5 mV -->
+        <value>114</value>  <!-- 1704 MHz @ 900 mV -->
+        <value>145</value>  <!-- 1800 MHz @ 987.5 mV -->
+        <value>166</value>  <!-- 1908 MHz @ 1025 mV -->
+        <value>175</value>  <!-- 2016 MHz @ 1025 mV -->
+        <value>182</value>  <!-- 2100 MHz @ 1025 mV -->
+        <value>201</value>  <!-- 2208 MHz @ 1050 mV -->
+    </array>
+
+    <!-- Shared cluster overhead (L2, bus) while any core of the cluster runs. -->
+    <item name="cpu.cluster_power.cluster0">10</item>
+    <item name="cpu.cluster_power.cluster1">30</item>
+
+    <!-- Fallback used only if the cluster arrays above are missing. -->
+    <item name="cpu.active">20</item>
+
+    <!-- Device awake, CPUs idle, screen off (SoC + LPDDR4 + PMIC rails). -->
+    <item name="cpu.idle">40</item>
+
+    <!-- Whole device in suspend. -->
+    <item name="cpu.suspend">10</item>
+
+    <!-- Only used if the kernel exposes memory-bandwidth buckets; the A311D
+         doesn't, so this is inert. -->
+    <array name="memory.bandwidths">
+        <value>25</value>
+    </array>
+
+    <!-- ===== Wi-Fi (USB dongle, 3.3 V on the USB port) =====
+         Typical RTL88x1CU/RTL8811CU figures; dongles vary. -->
+    <item name="wifi.controller.idle">40</item>
+    <item name="wifi.controller.rx">90</item>
+    <item name="wifi.controller.tx">230</item>
+    <item name="wifi.controller.voltage">3300</item>
+    <!-- Used when the driver doesn't report per-state activity. -->
+    <item name="wifi.on">40</item>
+    <item name="wifi.active">130</item>
+    <item name="wifi.scan">80</item>
+
+    <!-- ===== Bluetooth (USB dongle, 3.3 V) =====
+         Only applied if the controller reports activity energy info. -->
+    <item name="bluetooth.controller.idle">1.5</item>
+    <item name="bluetooth.controller.rx">18</item>
+    <item name="bluetooth.controller.tx">25</item>
+    <item name="bluetooth.controller.voltage">3300</item>
+
+    <!-- ===== Battery ===== -->
+    <!-- 4000 mAh; matches design_capacity in the RK818 battery node
+         (meson-g12b-odroid-go-ultra.dts, inherited by the Max 3 Pro DTS). -->
+    <item name="battery.capacity">4000</item>
+</device>

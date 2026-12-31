@@ -1,0 +1,282 @@
+# Project: frameworks/opt/net/wifi
+# Group: default
+# Wi-Fi HAL: autodetect USB dongles by USB id (modules.alias), load the driver and
+# its dependencies (modules.dep), wait for the interface, rename it to wlan0.
+# Active when the board names no fixed driver (BOARD_WLAN_DEVICE unset).
+# insmod treats EEXIST as loaded (ueventd modalias handling may race us).
+# Based on andr36oid/android_frameworks_opt_net_wifi 21bff4f and Rockchip rk_wifi_ctrl.
+
+diff --git a/libwifi_hal/wifi_hal_common.cpp b/libwifi_hal/wifi_hal_common.cpp
+index 5c956f2..048090f 100644
+--- a/libwifi_hal/wifi_hal_common.cpp
++++ b/libwifi_hal/wifi_hal_common.cpp
+@@ -16,12 +16,25 @@
+ 
+ #include "hardware_legacy/wifi.h"
+ 
++#include <dirent.h>
++#include <errno.h>
+ #include <fcntl.h>
++#include <fnmatch.h>
++#include <net/if.h>
+ #include <stdlib.h>
++#include <sys/ioctl.h>
++#include <string.h>
++#include <sys/socket.h>
+ #include <unistd.h>
+ #include <time.h>
+ 
++#include <algorithm>
++#include <string>
++#include <vector>
++
++#include <android-base/file.h>
+ #include <android-base/logging.h>
++#include <android-base/strings.h>
+ #include <cutils/misc.h>
+ #include <cutils/properties.h>
+ #include <sys/syscall.h>
+@@ -68,9 +81,15 @@ static int insmod(const char *filename, const char *args) {
+   }
+ 
+   ret = syscall(__NR_finit_module, fd, args, 0);
++  int saved_errno = errno;
+ 
+   close(fd);
++  if (ret < 0 && saved_errno == EEXIST) {
++    // Already loaded (ueventd modalias handling or an earlier call).
++    return 0;
++  }
+   if (ret < 0) {
++    errno = saved_errno;
+     PLOG(ERROR) << "finit_module return: " << ret;
+   }
+ 
+@@ -130,7 +149,206 @@ int wifi_change_driver_state(const char *state) {
+ }
+ #endif
+ 
++
++// ---------------------------------------------------------------------------
++// USB dongle autodetection (used when the board names no fixed driver module).
++//
++// Like Rockchip's rk_wifi_ctrl, but instead of a hand-kept vid/pid table the
++// USB ids come from the kernel's own modules.alias, so every dongle the
++// installed drivers support is recognised. The modules and their dependencies
++// (modules.dep) are loaded here; ueventd's modalias handling may race us, which
++// insmod() tolerates (EEXIST).
++// ---------------------------------------------------------------------------
++#if !defined(WIFI_DRIVER_MODULE_PATH) && !defined(WIFI_DRIVER_STATE_CTRL_PARAM)
++#define WIFI_USB_AUTODETECT 1
++
++static const char kModuleDir[] = "/vendor/lib/modules/";
++static const char kUsbDevices[] = "/sys/bus/usb/devices";
++static const char kNetClass[] = "/sys/class/net";
++
++static std::vector<std::string> usb_modaliases() {
++  std::vector<std::string> out;
++  DIR *d = opendir(kUsbDevices);
++  if (!d) return out;
++  while (struct dirent *e = readdir(d)) {
++    if (e->d_name[0] == '.') continue;
++    std::string content;
++    if (android::base::ReadFileToString(
++            std::string(kUsbDevices) + "/" + e->d_name + "/modalias", &content)) {
++      out.push_back(android::base::Trim(content));
++    }
++  }
++  closedir(d);
++  return out;
++}
++
++// Names of modules (from modules.alias) that claim a plugged-in USB interface.
++static std::vector<std::string> usb_candidate_modules() {
++  std::vector<std::string> result;
++  std::string aliases;
++  if (!android::base::ReadFileToString(std::string(kModuleDir) + "modules.alias", &aliases)) {
++    PLOG(ERROR) << "Cannot read modules.alias";
++    return result;
++  }
++  std::vector<std::string> devs = usb_modaliases();
++  for (const std::string &line : android::base::Split(aliases, "\n")) {
++    if (!android::base::StartsWith(line, "alias usb:")) continue;
++    std::vector<std::string> f = android::base::Split(line, " ");
++    if (f.size() != 3) continue;
++    for (const std::string &dev : devs) {
++      if (fnmatch(f[1].c_str(), dev.c_str(), 0) == 0) {
++        if (std::find(result.begin(), result.end(), f[2]) == result.end()) {
++          LOG(INFO) << "USB " << dev << " -> module " << f[2];
++          result.push_back(f[2]);
++        }
++        break;
++      }
++    }
++  }
++  return result;
++}
++
++static bool is_bluetooth_module(const std::string &m) {
++  return m == "btusb" || m == "btrtl" || m == "btmtk" || m == "btbcm" || m == "btintel";
++}
++
++static std::string module_file(const std::string &name) {
++  std::string path = std::string(kModuleDir) + name + ".ko";
++  if (access(path.c_str(), R_OK) == 0) return path;
++  std::string dashed = name;
++  std::replace(dashed.begin(), dashed.end(), '_', '-');
++  path = std::string(kModuleDir) + dashed + ".ko";
++  if (access(path.c_str(), R_OK) == 0) return path;
++  return "";
++}
++
++// Load a module with its dependencies. modules.dep lists the dependencies in
++// the order modprobe would unwind them, so they are loaded back to front.
++static int load_module_with_deps(const std::string &name) {
++  std::string path = module_file(name);
++  if (path.empty()) {
++    LOG(ERROR) << "No module file for " << name;
++    return -1;
++  }
++  std::string dep;
++  std::vector<std::string> deps;
++  if (android::base::ReadFileToString(std::string(kModuleDir) + "modules.dep", &dep)) {
++    std::string key = path + ":";
++    for (const std::string &line : android::base::Split(dep, "\n")) {
++      if (android::base::StartsWith(line, key)) {
++        for (const std::string &d : android::base::Split(line.substr(key.size()), " ")) {
++          if (!d.empty()) deps.push_back(d);
++        }
++        break;
++      }
++    }
++  }
++  for (auto it = deps.rbegin(); it != deps.rend(); ++it) {
++    if (insmod(it->c_str(), "") < 0) return -1;
++  }
++  return insmod(path.c_str(), "");
++}
++
++static std::string find_wireless_iface(bool skip_p2p) {
++  std::string found;
++  DIR *d = opendir(kNetClass);
++  if (!d) return found;
++  while (struct dirent *e = readdir(d)) {
++    if (e->d_name[0] == '.') continue;
++    if (skip_p2p && strncmp(e->d_name, "p2p", 3) == 0) continue;
++    std::string base = std::string(kNetClass) + "/" + e->d_name;
++    if (access((base + "/phy80211").c_str(), F_OK) == 0 ||
++        access((base + "/wireless").c_str(), F_OK) == 0) {
++      found = e->d_name;
++      break;
++    }
++  }
++  closedir(d);
++  return found;
++}
++
++// The kernel only renames interfaces that are down.
++static void rename_iface(const std::string &from, const std::string &to) {
++  if (from == to) return;
++  int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
++  if (s < 0) return;
++  struct ifreq ifr = {};
++  strlcpy(ifr.ifr_name, from.c_str(), IFNAMSIZ);
++  if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0 && (ifr.ifr_flags & IFF_UP)) {
++    ifr.ifr_flags &= ~IFF_UP;
++    ioctl(s, SIOCSIFFLAGS, &ifr);
++  }
++  struct ifreq rn = {};
++  strlcpy(rn.ifr_name, from.c_str(), IFNAMSIZ);
++  strlcpy(rn.ifr_newname, to.c_str(), IFNAMSIZ);
++  if (ioctl(s, SIOCSIFNAME, &rn) < 0) {
++    PLOG(WARNING) << "Cannot rename " << from << " to " << to;
++  }
++  close(s);
++}
++
++static bool wait_for_wlan_iface(int timeout_ms) {
++  for (int waited = 0; waited <= timeout_ms; waited += 200) {
++    if (!find_wireless_iface(true).empty()) return true;
++    usleep(200000);
++  }
++  return false;
++}
++
++static int usb_wifi_loaded() { return !find_wireless_iface(true).empty(); }
++
++static int usb_wifi_load_driver() {
++  if (usb_wifi_loaded()) {
++    property_set(DRIVER_PROP_NAME, "ok");
++    is_driver_loaded = true;
++    return 0;
++  }
++  std::vector<std::string> cands = usb_candidate_modules();
++  std::vector<std::string> wifi, bt;
++  for (const std::string &m : cands) (is_bluetooth_module(m) ? bt : wifi).push_back(m);
++  // rtl8xxxu is the generic Realtek fallback; prefer rtw88/mt76 when both claim an id.
++  if (wifi.size() > 1) {
++    wifi.erase(std::remove(wifi.begin(), wifi.end(), "rtl8xxxu"), wifi.end());
++  }
++  if (wifi.empty()) {
++    // Built-in driver, or the dongle is still enumerating: give it a moment.
++    if (!wait_for_wlan_iface(2000)) {
++      LOG(ERROR) << "No supported USB Wi-Fi dongle found";
++      return -1;
++    }
++  } else {
++    for (const std::string &m : wifi) {
++      if (load_module_with_deps(m) == 0) break;
++    }
++  }
++  // Combo dongles also carry a Bluetooth interface (btusb + firmware helper).
++  for (const std::string &m : bt) load_module_with_deps(m);
++
++  if (!wait_for_wlan_iface(8000)) {
++    PLOG(ERROR) << "Wi-Fi interface did not appear";
++    property_set(DRIVER_PROP_NAME, "timeout");
++    return -1;
++  }
++  char want[PROPERTY_VALUE_MAX];
++  property_get("wifi.interface", want, "wlan0");
++  std::string got = find_wireless_iface(true);
++  if (!got.empty() && got != want) rename_iface(got, want);
++  property_set(DRIVER_PROP_NAME, "ok");
++  is_driver_loaded = true;
++  return 0;
++}
++#endif  // WIFI_USB_AUTODETECT
++
+ int is_wifi_driver_loaded() {
++#ifdef WIFI_USB_AUTODETECT
++  // Loaded when a wireless interface exists (dongle plugged in, driver bound).
++  if (usb_wifi_loaded()) return 1;
++  if (is_driver_loaded) {
++    is_driver_loaded = false;
++    property_set(DRIVER_PROP_NAME, "unloaded");
++  }
++  return 0;
++#endif
+   char driver_status[PROPERTY_VALUE_MAX];
+ #ifdef WIFI_DRIVER_MODULE_PATH
+   FILE *proc;
+@@ -178,6 +396,9 @@ int is_wifi_driver_loaded() {
+ }
+ 
+ int wifi_load_driver() {
++#ifdef WIFI_USB_AUTODETECT
++  return usb_wifi_load_driver();
++#endif
+ #ifdef WIFI_DRIVER_MODULE_PATH
+   if (is_wifi_driver_loaded()) {
+     return 0;
+@@ -210,6 +431,10 @@ int wifi_load_driver() {
+ }
+ 
+ int wifi_unload_driver() {
++#ifdef WIFI_USB_AUTODETECT
++  // The dongle's driver stays loaded; it goes away with the dongle.
++  return 0;
++#endif
+   if (!is_wifi_driver_loaded()) {
+     return 0;
+   }

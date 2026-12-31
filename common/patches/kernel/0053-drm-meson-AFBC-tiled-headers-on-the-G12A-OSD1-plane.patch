@@ -1,0 +1,92 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] drm/meson: AFBC tiled headers on the G12A OSD1 plane
+
+The decoder setup handles tiled headers, but no such modifier was advertised. Add the two
+layouts of the vendor driver (khadas-vims-5.4.y): 16x16 and 32x8, for RGB only. Mali writes
+solid-colour blocks with tiled headers, so SC and TILED go together.
+
+These buffers are laid out in whole tiles, so program the aligned size. With the visible size
+a 480-pixel-wide picture was scrambled. The bounding box still selects the visible area.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/drivers/gpu/drm/meson/meson_osd_afbcd.c b/drivers/gpu/drm/meson/meson_osd_afbcd.c
+index 3ca1bdf9d..c6274482d 100644
+--- a/drivers/gpu/drm/meson/meson_osd_afbcd.c
++++ b/drivers/gpu/drm/meson/meson_osd_afbcd.c
+@@ -357,6 +357,22 @@ static int meson_g12a_afbcd_setup(struct meson_drm *priv)
+ {
+ 	u32 format = meson_g12a_afbcd_pixel_fmt(priv->afbcd.modifier,
+ 						priv->afbcd.format);
++	u32 buf_width = priv->viu.osd1_width;
++	u32 buf_height = ALIGN(priv->viu.osd1_height, 32);
++
++	/*
++	 * Tiled headers are stored in tiles of 8x8 superblocks, and the
++	 * decoder counts only whole tiles per row. Give it the aligned size;
++	 * the bounding box below selects the visible picture.
++	 */
++	if (priv->afbcd.modifier & AFBC_FORMAT_MOD_TILED) {
++		bool wide = (priv->afbcd.modifier &
++			     AFBC_FORMAT_MOD_BLOCK_SIZE_MASK) ==
++			    AFBC_FORMAT_MOD_BLOCK_SIZE_32x8;
++
++		buf_width = ALIGN(priv->viu.osd1_width, wide ? 256 : 128);
++		buf_height = ALIGN(priv->viu.osd1_height, wide ? 64 : 128);
++	}
+ 
+ 	if (priv->afbcd.modifier & AFBC_FORMAT_MOD_YTR)
+ 		format |= VPU_MAFBC_YUV_TRANSFORM;
+@@ -379,9 +395,9 @@ static int meson_g12a_afbcd_setup(struct meson_drm *priv)
+ 	meson_rdma_writel_sync(priv, 0,
+ 			       VPU_MAFBC_HEADER_BUF_ADDR_HIGH_S0);
+ 
+-	meson_rdma_writel_sync(priv, priv->viu.osd1_width,
++	meson_rdma_writel_sync(priv, buf_width,
+ 			       VPU_MAFBC_BUFFER_WIDTH_S0);
+-	meson_rdma_writel_sync(priv, ALIGN(priv->viu.osd1_height, 32),
++	meson_rdma_writel_sync(priv, buf_height,
+ 			       VPU_MAFBC_BUFFER_HEIGHT_S0);
+ 
+ 	meson_rdma_writel_sync(priv, 0,
+diff --git a/drivers/gpu/drm/meson/meson_plane.c b/drivers/gpu/drm/meson/meson_plane.c
+index 039aaabf2..690b6344a 100644
+--- a/drivers/gpu/drm/meson/meson_plane.c
++++ b/drivers/gpu/drm/meson/meson_plane.c
+@@ -75,7 +75,9 @@ static int meson_plane_atomic_check(struct drm_plane *plane,
+ 				   AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 |	\
+ 				   AFBC_FORMAT_MOD_YTR |		\
+ 				   AFBC_FORMAT_MOD_SPARSE |		\
+-				   AFBC_FORMAT_MOD_SPLIT)
++				   AFBC_FORMAT_MOD_SPLIT |		\
++				   AFBC_FORMAT_MOD_TILED |		\
++				   AFBC_FORMAT_MOD_SC)
+ 
+ /* Takes a fixed 16.16 number and converts it to integer. */
+ static inline int64_t fixed16_to_int(int64_t value)
+@@ -534,6 +536,23 @@ static const uint64_t format_modifiers_afbc_g12a[] = {
+ 				AFBC_FORMAT_MOD_YTR |
+ 				AFBC_FORMAT_MOD_SPARSE |
+ 				AFBC_FORMAT_MOD_SPLIT),
++	/*
++	 * Tiled headers, as written by Mali GPUs with AFBC 1.2: always with
++	 * solid colour blocks, which need no decoder setting. The same two
++	 * modifiers as the Amlogic vendor driver.
++	 */
++	DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
++				AFBC_FORMAT_MOD_TILED |
++				AFBC_FORMAT_MOD_SC |
++				AFBC_FORMAT_MOD_YTR |
++				AFBC_FORMAT_MOD_SPARSE |
++				AFBC_FORMAT_MOD_SPLIT),
++	DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 |
++				AFBC_FORMAT_MOD_TILED |
++				AFBC_FORMAT_MOD_SC |
++				AFBC_FORMAT_MOD_YTR |
++				AFBC_FORMAT_MOD_SPARSE |
++				AFBC_FORMAT_MOD_SPLIT),
+ 	DRM_FORMAT_MOD_LINEAR,
+ 	DRM_FORMAT_MOD_INVALID,
+ };

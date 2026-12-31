@@ -1,0 +1,18 @@
+# Stateful V4L2 codec controls/streaming. DAC grants media access to /dev/video*.
+allowxperm mediacodec video_device:chr_file ioctl { 0x5600-0x56ff };
+# Codec2's gralloc-backed BLOB/graphic buffers use the CMA heap through gralloc.
+allow mediacodec dmabuf_cma_heap_device:chr_file r_file_perms;
+get_prop(mediacodec, vendor_max3pro_codec_prop)
+
+# Compatibility with the kernel's tmpfs:file labeling of memfd-backed FMQs.
+# Keep codec-owned shared memory distinct from unrelated tmpfs objects.
+type mediacodec_tmpfs, file_type, mlstrustedobject;
+tmpfs_domain(mediacodec)
+allow mediacodec { appdomain_tmpfs system_server_tmpfs mediaserver_tmpfs }:file { read write getattr map };
+allow { appdomain hal_codec2_client } mediacodec_tmpfs:file { read write getattr map };
+
+# Software Codec2 exchanges the same FMQ and linear-buffer descriptors.
+type mediaswcodec_tmpfs, file_type, mlstrustedobject;
+tmpfs_domain(mediaswcodec)
+allow mediaswcodec { appdomain_tmpfs system_server_tmpfs }:file { read write getattr map };
+allow { appdomain hal_codec2_client } mediaswcodec_tmpfs:file { read write getattr map };

@@ -1,0 +1,27 @@
+# Android fstab for the Powkiddy RGB10 Max 3 Pro.
+# /dev/block/by-name/* are the eMMC's partitions (blkdevparts= on the kernel
+# command line, androidboot.boot_devices=soc/ffe07000.mmc). The microSD card
+# is storage, managed by vold (portable or adopted).
+#
+# /data is not encrypted (no fileencryption=): the A311D has no hardware
+# crypto engine for it, so every read and write would go through software AES
+# on the CPU, which costs boot and app start time on a handheld with no lock
+# screen. Changing this on a device that already has data needs a wipe
+# (recovery > Factory reset; a full emmc.img flash starts with empty userdata).
+#<src>                         <mnt_point>  <type>  <mnt_flags and options>                                         <fs_mgr_flags>
+system                          /system      erofs   ro                                                              wait,logical,first_stage_mount
+system                          /system      ext4    ro,barrier=1                                                    wait,logical,first_stage_mount
+vendor                          /vendor      erofs   ro                                                              wait,logical,first_stage_mount
+vendor                          /vendor      ext4    ro,barrier=1                                                    wait,logical,first_stage_mount
+/dev/block/by-name/metadata     /metadata    ext4    noatime,nosuid,nodev,discard                                    wait,check,formattable,first_stage_mount
+/dev/block/by-name/userdata     /data        f2fs    noatime,nosuid,nodev,discard,reserve_root=32768,resgid=1065     latemount,wait,check,quota,formattable,fscompress,readahead_size_kb=128
+/dev/block/by-name/userdata     /data        ext4    noatime,nosuid,nodev,nodelalloc,nomblk_io_submit,errors=panic   latemount,wait,check,quota,formattable,reservedsize=32M
+/dev/block/by-name/cache        /cache       ext4    noatime,nosuid,nodev,nodelalloc,nomblk_io_submit,errors=panic   latemount,wait,check,formattable
+/dev/block/by-name/misc         /misc        emmc    defaults                                                        defaults
+
+# microSD card and USB storage
+/devices/platform/soc/ffe05000.mmc/mmc_host*  auto  auto  defaults  voldmanaged=sdcard1:auto,encryptable=userdata
+/devices/platform/soc/ffe09000.usb*           auto  auto  defaults  voldmanaged=usb:auto
+
+# zram swap: /vendor/etc/fstab.zram.<size> (configs/zram), set up by
+# init.g12b.handheld.rc after boot

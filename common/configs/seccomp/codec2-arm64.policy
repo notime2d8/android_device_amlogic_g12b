@@ -1,0 +1,18 @@
+# libchrome task runners and V4L2 event polling, extending the base Codec2 policy.
+epoll_create1: 1
+epoll_ctl: 1
+epoll_pwait: 1
+eventfd2: 1
+timerfd_create: 1
+timerfd_gettime: 1
+timerfd_settime: 1
+fcntl: 1
+sched_getaffinity: 1
+prlimit64: 1
+set_robust_list: 1
+clock_nanosleep: 1
+# libchrome's task runner checks its parent while creating output-pool workers.
+getppid: 1
+uname: 1
+# libchrome queries available memory when sizing its worker pool.
+sysinfo: 1

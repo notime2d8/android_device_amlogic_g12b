@@ -1,0 +1,10 @@
+// Tethering module config (USB NCM, Wi-Fi P2P, Bluetooth PAN), from the Rockchip handheld trees.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+runtime_resource_overlay {
+    name: "Max3ProTetheringOverlay",
+    resource_dirs: ["res"],
+    sdk_version: "current",
+    vendor: true,
+}

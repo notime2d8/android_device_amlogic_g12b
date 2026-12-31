@@ -1,0 +1,15 @@
+type dmabuf_cma_heap_device, dmabuf_heap_device_type, dev_type;
+
+allow hal_graphics_allocator_default graphics_device:dir search;
+allow hal_graphics_allocator_default graphics_device:chr_file { open read write ioctl map rw_file_perms};
+allow hal_graphics_allocator_default dmabuf_system_heap_device:chr_file r_file_perms;
+allow hal_graphics_allocator_default dmabuf_cma_heap_device:chr_file r_file_perms;
+
+# Kernel 6.18 labels memfd-backed gralloc metadata as tmpfs:file; the newer
+# platform's memfd_file class grants do not cover these shared descriptors.
+typeattribute hal_graphics_allocator_default_tmpfs mlstrustedobject;
+allow { hal_graphics_allocator_client appdomain } hal_graphics_allocator_default_tmpfs:file { read write getattr map };
+allow { hal_graphics_allocator_client appdomain -isolated_app_all } sysfs_gpu:file r_file_perms;
+get_prop(hal_graphics_allocator_client, vendor_max3pro_graphics_prop)
+get_prop(appdomain, vendor_max3pro_graphics_prop)
+get_prop(hal_graphics_allocator_default, vendor_max3pro_graphics_prop)

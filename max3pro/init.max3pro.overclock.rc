@@ -1,0 +1,11 @@
+# The kernel starts with boost off. Both properties exist only for this boot.
+on property:sys.max3pro.cpufreq.overclock=1
+    write /sys/devices/system/cpu/cpufreq/boost 1
+    setprop vendor.max3pro.cpufreq.overclock.applied 1
+
+on property:sys.max3pro.cpufreq.overclock=0
+    write /sys/devices/system/cpu/cpufreq/boost 0
+    # Toggling boost resets the policy max requests. Reapply the saved caps.
+    write /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq ${persist.sys.max3pro.cpufreq.max_freq.policy0:-1800000}
+    write /sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq ${persist.sys.max3pro.cpufreq.max_freq.policy2:-2208000}
+    setprop vendor.max3pro.cpufreq.overclock.applied 0

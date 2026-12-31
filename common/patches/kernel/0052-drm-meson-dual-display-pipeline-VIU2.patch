@@ -1,0 +1,2465 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] drm/meson: dual display pipeline (VIU2) on the Libre Computer DRM
+
+Add a second CRTC on VIU2, so the panel and HDMI can show different content. VIU1 has the
+overlay planes, scaler, AFBC, gamma, VRR and 10-bit output; VIU2 has one plane.
+
+Both outputs can use both CRTCs, so userspace can give VIU1 to HDMI while it is connected.
+10-bit, interlaced and pixel-repeated modes are refused on VIU2. Module parameters:
+
+  meson_drm.flexible_viu=0   fixed assignment
+  meson_drm.dsi_on_viu2=1    swap the default assignment
+  meson_drm.viu2=0           one CRTC
+
+Details:
+- The VIU2 clock (cts_vpu_clkc) must be on before the first VIU2 register access, or the bus
+  stalls and the SoC freezes.
+- Hold the VIU2 FIFO for 31 lines after vsync, as VIU1 does. The layer registers are written
+  from an interrupt that can run up to 25 lines late, which shifted the picture. Corrupted
+  frames caused by activity on the other CRTC remain.
+- Publish the VIU2 flip event together with the plane state, so a buffer isn't released while
+  it is still shown. Give the VIU2 plane a zpos, as DRM requires.
+- With VIU2 on, the panel's gamma port never becomes ready. Stop at the first timeout; each
+  panel enable took about 15 s.
+- Blend the panel's planes in one color space (YUV), and convert to RGB at the end.
+- Refuse layer orders the blender can't show, and honour opaque blending on both OSDs.
+- Encoders don't remove the next bridge, which isn't theirs (use after free).
+
+Also adds OSD1 180/mirror rotation, HDMI extcon, the HF-VSIF content type default and the
+G12 HDMI PHY table from the 5.4 vendor kernel.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/drivers/gpu/drm/meson/Makefile b/drivers/gpu/drm/meson/Makefile
+index d13ce9daa..05981125b 100644
+--- a/drivers/gpu/drm/meson/Makefile
++++ b/drivers/gpu/drm/meson/Makefile
+@@ -2,7 +2,7 @@
+ meson-drm-y := meson_drv.o meson_plane.o meson_plane2.o meson_crtc.o meson_encoder_cvbs.o
+ meson-drm-y += meson_viu.o meson_vpp.o meson_venc.o meson_vclk.o meson_overlay.o
+ meson-drm-y += meson_overlay2.o
+-meson-drm-y += meson_rdma.o meson_osd_afbcd.o meson_writeback.o
++meson-drm-y += meson_rdma.o meson_osd_afbcd.o meson_writeback.o meson_viu2.o
+ meson-drm-y += meson_encoder_hdmi.o meson_encoder_dsi.o
+ 
+ obj-$(CONFIG_DRM_MESON) += meson-drm.o
+diff --git a/drivers/gpu/drm/meson/meson_crtc.c b/drivers/gpu/drm/meson/meson_crtc.c
+index 0340f9594..759021ca3 100644
+--- a/drivers/gpu/drm/meson/meson_crtc.c
++++ b/drivers/gpu/drm/meson/meson_crtc.c
+@@ -1735,7 +1735,17 @@ void meson_crtc_irq(struct meson_drm *priv)
+ void meson_crtc_set_vrr_range(struct drm_crtc *crtc, u16 min_vfreq,
+ 			      u16 max_vfreq)
+ {
+-	struct meson_crtc *meson_crtc = to_meson_crtc(crtc);
++	struct meson_crtc *meson_crtc;
++
++	/*
++	 * Only the VIU1 CRTC does VRR. With the dual display pipeline the HDMI
++	 * encoder can sit on the VIU2 CRTC (meson_viu2.c), which is not a
++	 * struct meson_crtc and never exposes VRR_ENABLED.
++	 */
++	if (!crtc || crtc->funcs != &meson_crtc_funcs)
++		return;
++
++	meson_crtc = to_meson_crtc(crtc);
+ 
+ 	/* A degenerate range (min >= max) is treated as no usable VRR range. */
+ 	if (min_vfreq && max_vfreq && min_vfreq < max_vfreq) {
+diff --git a/drivers/gpu/drm/meson/meson_drv.c b/drivers/gpu/drm/meson/meson_drv.c
+index 5baee8b9c..bc27e0cf6 100644
+--- a/drivers/gpu/drm/meson/meson_drv.c
++++ b/drivers/gpu/drm/meson/meson_drv.c
+@@ -20,6 +20,7 @@
+ #include <linux/soc/amlogic/meson-canvas.h>
+ 
+ #include <drm/clients/drm_client_setup.h>
++#include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_drv.h>
+ #include <drm/drm_fbdev_dma.h>
+@@ -46,10 +47,47 @@
+ #include "meson_venc.h"
+ #include "meson_vpp.h"
+ #include "meson_rdma.h"
++#include "meson_viu2.h"
+ 
+ #define DRIVER_NAME "meson"
+ #define DRIVER_DESC "Amlogic Meson DRM driver"
+ 
++/*
++ * Dual pipeline (G12A/G12B/SM1 VIU2) output assignment. By default the
++ * MIPI-DSI panel is CRTC 0 / VIU1 (OSD scaler, video overlay plane) and HDMI
++ * is CRTC 1 / VIU2 (no scaler). dsi_on_viu2=1 swaps them, so the panel can
++ * use the VIU2 rotator (see viu2_rotator) while HDMI gets the scaler.
++ */
++/* meson_drm.viu2=0: no VIU2, panel and HDMI share VIU1 (one CRTC) */
++static bool viu2 = true;
++module_param(viu2, bool, 0444);
++MODULE_PARM_DESC(viu2, "Dual display: use the VIU2 pipeline when the device tree describes it (default: Y)");
++
++static bool dsi_on_viu2;
++module_param(dsi_on_viu2, bool, 0444);
++MODULE_PARM_DESC(dsi_on_viu2, "Dual display: drive the DSI panel from VIU2 (CRTC 1) and HDMI from VIU1 (default: N)");
++
++/*
++ * meson_drm.flexible_viu=0: each output only accepts the CRTC that
++ * dsi_on_viu2 gives it, as before the outputs could change VIU at run time.
++ */
++static bool flexible_viu = true;
++module_param(flexible_viu, bool, 0444);
++MODULE_PARM_DESC(flexible_viu, "Dual display: the panel and HDMI both accept both CRTCs, userspace picks with each modeset (default: Y)");
++
++static bool viu2_rotator;
++module_param(viu2_rotator, bool, 0444);
++MODULE_PARM_DESC(viu2_rotator, "Dual display: expose 90/270 degrees rotation on the VIU2 plane, G12B only, experimental (default: N)");
++
++static bool hdmi_game_mode = true;
++module_param(hdmi_game_mode, bool, 0444);
++MODULE_PARM_DESC(hdmi_game_mode, "HDMI: default the \"content type\" property to Game, which also requests ALLM (default: Y)");
++
++static const struct soc_device_attribute meson_g12b_soc[] = {
++	{ .soc_id = "G12B*", },
++	{ /* sentinel */ }
++};
++
+ /**
+  * DOC: Video Processing Unit
+  *
+@@ -65,8 +103,73 @@
+  * - Powering Up HDMI controller and PHY
+  */
+ 
++/* The current post-blend programming cannot interleave OSD and video. */
++static bool meson_g12a_blend_order_valid(const int z[4])
++{
++	int osd_min = z[0] < 0 ? z[1] : z[0];
++	int video_max = z[2] < 0 ? z[3] : z[2];
++
++	if (z[2] >= 0 && z[3] >= 0 && z[2] > z[3])
++		return false;
++	if (z[1] >= 0 && (osd_min < 0 || z[1] < osd_min))
++		osd_min = z[1];
++	if (z[3] >= 0 && z[3] > video_max)
++		video_max = z[3];
++	if (osd_min < 0 || video_max < 0 || video_max < osd_min)
++		return true;
++
++	/* Only VD1 can move above OSD1, using the otherwise unused OSD2 port. */
++	return z[2] >= 0 && z[3] < 0 && z[1] < 0 && z[2] > z[0];
++}
++
++static int meson_atomic_check(struct drm_device *dev,
++			     struct drm_atomic_state *state)
++{
++	struct meson_drm *priv = dev->dev_private;
++	struct drm_plane *planes[] = {
++		priv->primary_plane, priv->osd2_plane,
++		priv->overlay_plane, priv->overlay2_plane,
++	};
++	struct drm_plane_state *old, *new, *ps[4];
++	struct drm_plane *plane;
++	bool check_order;
++	int i, ret, z[4];
++
++	if (!meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A))
++		return drm_atomic_helper_check(dev, state);
++
++	check_order = drm_atomic_get_new_crtc_state(state, priv->crtc) != NULL;
++	for_each_oldnew_plane_in_state(state, plane, old, new, i) {
++		if (old->crtc == priv->crtc || new->crtc == priv->crtc)
++			check_order = true;
++	}
++	if (!check_order)
++		return drm_atomic_helper_check(dev, state);
++
++	/* Include unchanged VIU1 planes when checking a partial update. */
++	for (i = 0; i < ARRAY_SIZE(planes); i++) {
++		ps[i] = drm_atomic_get_plane_state(state, planes[i]);
++		if (IS_ERR(ps[i]))
++			return PTR_ERR(ps[i]);
++	}
++	ret = drm_atomic_helper_check(dev, state);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < ARRAY_SIZE(planes); i++)
++		z[i] = ps[i]->crtc == priv->crtc && ps[i]->visible ?
++			ps[i]->zpos : -1;
++
++	if (!meson_g12a_blend_order_valid(z)) {
++		drm_dbg_kms(dev, "unsupported OSD/video z-order %d/%d/%d/%d\n",
++			    z[0], z[1], z[2], z[3]);
++		return -EINVAL;
++	}
++	return 0;
++}
++
+ static const struct drm_mode_config_funcs meson_mode_config_funcs = {
+-	.atomic_check        = drm_atomic_helper_check,
++	.atomic_check        = meson_atomic_check,
+ 	.atomic_commit       = drm_atomic_helper_commit,
+ 	.fb_create           = drm_gem_fb_create,
+ };
+@@ -201,7 +304,7 @@ static void meson_debugfs_init(struct drm_minor *minor)
+ DEFINE_DRM_GEM_DMA_FOPS(fops);
+ 
+ static const struct drm_driver meson_driver = {
+-	.driver_features	= DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
++	.driver_features	= DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_RENDER,
+ 
+ 	/* DMA Ops */
+ 	DRM_GEM_DMA_DRIVER_OPS_WITH_DUMB_CREATE(meson_dumb_create),
+@@ -347,6 +450,8 @@ static int meson_drv_bind_master(struct device *dev, bool has_components)
+ 	priv->dev = dev;
+ 	priv->compat = match->compat;
+ 	priv->afbcd.ops = match->afbcd_ops;
++	spin_lock_init(&priv->vsync_lock);
++	spin_lock_init(&priv->venc_mux_lock);
+ 
+ 	regs = devm_platform_ioremap_resource_byname(pdev, "vpu");
+ 	if (IS_ERR(regs)) {
+@@ -416,9 +521,40 @@ static int meson_drv_bind_master(struct device *dev, bool has_components)
+ 
+ 	priv->vsync_irq = platform_get_irq(pdev, 0);
+ 
+-	ret = drm_vblank_init(drm, 1);
++	/*
++	 * The G12A+ VIU2 path is exposed as a second CRTC only when the
++	 * device tree describes its vsync interrupt.
++	 */
++	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A)) {
++		ret = platform_get_irq_byname_optional(pdev, "viu2-vsync");
++		priv->viu2_vsync_irq = ret > 0 ? ret : 0;
++		if (priv->viu2_vsync_irq && !viu2) {
++			dev_info(dev, "VIU2 described but disabled with meson_drm.viu2=0\n");
++			priv->viu2_vsync_irq = 0;
++		}
++	}
++
++	if (meson_has_viu2(priv)) {
++		priv->dsi_on_viu2 = dsi_on_viu2;
++		priv->flexible_viu = flexible_viu;
++		/* The VIU2 rotator only exists on G12B (BSP: cpu_id check) */
++		priv->viu2_rotator = viu2_rotator && soc_device_match(meson_g12b_soc);
++		if (viu2_rotator && !priv->viu2_rotator)
++			dev_warn(dev, "VIU2 rotator is only available on G12B\n");
++
++		ret = meson_canvas_alloc(priv->canvas,
++					 &priv->canvas_id_viu2_osd1);
++		if (ret)
++			goto free_canvas_vd2_2;
++		dev_info(dev, "VIU2 enabled, dual display: DSI on CRTC %u, HDMI on CRTC %u%s%s\n",
++			 meson_dsi_viu(priv), meson_hdmi_viu(priv),
++			 priv->flexible_viu ? " (userspace may swap them)" : "",
++			 priv->viu2_rotator ? ", VIU2 rotator" : "");
++	}
++
++	ret = drm_vblank_init(drm, meson_has_viu2(priv) ? 2 : 1);
+ 	if (ret)
+-		goto free_canvas_vd2_2;
++		goto free_canvas_viu2;
+ 
+ 	/* Assign limits per soc revision/package */
+ 	for (i = 0 ; i < ARRAY_SIZE(meson_drm_soc_attrs) ; ++i) {
+@@ -466,6 +602,8 @@ static int meson_drv_bind_master(struct device *dev, bool has_components)
+ 	 */
+ 	meson_viu_apply_ctm(priv);
+ 	meson_viu_apply_gamma(priv);
++	if (meson_has_viu2(priv))
++		meson_viu2_init(priv);
+ 	if (priv->afbcd.ops) {
+ 		ret = priv->afbcd.ops->init(priv);
+ 		if (ret)
+@@ -488,11 +626,23 @@ static int meson_drv_bind_master(struct device *dev, bool has_components)
+ 		}
+ 	}
+ 
++	/*
++	 * When the panel is CRTC 0, also make its connector the first one so
++	 * that simple single-display clients (fbdev, "first connector, first
++	 * CRTC" apps) pick the panel.
++	 */
++	if (meson_has_viu2(priv) && meson_dsi_viu(priv) == 0) {
++		ret = meson_encoder_dsi_probe(priv);
++		if (ret)
++			goto exit_afbcd;
++	}
++
+ 	ret = meson_encoder_hdmi_probe(priv);
+ 	if (ret)
+ 		goto exit_afbcd;
+ 
+-	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A)) {
++	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A) &&
++	    !(meson_has_viu2(priv) && meson_dsi_viu(priv) == 0)) {
+ 		ret = meson_encoder_dsi_probe(priv);
+ 		if (ret)
+ 			goto exit_afbcd;
+@@ -536,13 +686,28 @@ static int meson_drv_bind_master(struct device *dev, bool has_components)
+ 	 * different VENC muxes and cannot actually coexist. Removed;
+ 	 * meson_writeback_create()'s narrower setup stands alone.
+ 	 */
++	if (meson_has_viu2(priv)) {
++		ret = meson_viu2_create(priv);
++		if (ret)
++			goto exit_afbcd;
++	}
+ 
+ 	ret = request_irq(priv->vsync_irq, meson_irq, 0, drm->driver->name, drm);
+ 	if (ret)
+ 		goto exit_afbcd;
+ 
++	if (meson_has_viu2(priv)) {
++		ret = meson_viu2_request_irq(priv);
++		if (ret) {
++			free_irq(priv->vsync_irq, drm);
++			goto exit_afbcd;
++		}
++	}
++
+ 	drm_mode_config_reset(drm);
+ 
++	meson_encoder_hdmi_set_defaults(priv, hdmi_game_mode);
++
+ 	drm_kms_helper_poll_init(drm);
+ 
+ 	platform_set_drvdata(pdev, priv);
+@@ -556,10 +721,15 @@ static int meson_drv_bind_master(struct device *dev, bool has_components)
+ 	return 0;
+ 
+ uninstall_irq:
++	if (meson_has_viu2(priv))
++		meson_viu2_free_irq(priv);
+ 	free_irq(priv->vsync_irq, drm);
+ exit_afbcd:
+ 	if (priv->afbcd.ops)
+ 		priv->afbcd.ops->exit(priv);
++free_canvas_viu2:
++	if (meson_has_viu2(priv))
++		meson_canvas_free(priv->canvas, priv->canvas_id_viu2_osd1);
+ free_canvas_vd2_2:
+ 	meson_canvas_free(priv->canvas, priv->canvas_id_vd2_2);
+ free_canvas_vd2_1:
+@@ -608,11 +778,16 @@ static void meson_drv_unbind(struct device *dev)
+ 		meson_canvas_free(priv->canvas, priv->canvas_id_vd2_0);
+ 		meson_canvas_free(priv->canvas, priv->canvas_id_vd2_1);
+ 		meson_canvas_free(priv->canvas, priv->canvas_id_vd2_2);
++		if (meson_has_viu2(priv))
++			meson_canvas_free(priv->canvas,
++					  priv->canvas_id_viu2_osd1);
+ 	}
+ 
+ 	drm_dev_unregister(drm);
+ 	drm_kms_helper_poll_fini(drm);
+ 	drm_atomic_helper_shutdown(drm);
++	if (meson_has_viu2(priv))
++		meson_viu2_free_irq(priv);
+ 	free_irq(priv->vsync_irq, drm);
+ 	drm_dev_put(drm);
+ 
+@@ -652,6 +827,8 @@ static int __maybe_unused meson_drv_pm_resume(struct device *dev)
+ 	meson_venc_init(priv);
+ 	meson_vpp_init(priv);
+ 	meson_viu_init(priv);
++	if (meson_has_viu2(priv))
++		meson_viu2_init(priv);
+ 	/*
+ 	 * Audit #10: meson_viu_init() above reprograms the OSD matrix from
+ 	 * scratch (bypass on GXL/GXM, fixed RGB709->YUV709l on G12A+), and
+diff --git a/drivers/gpu/drm/meson/meson_drv.h b/drivers/gpu/drm/meson/meson_drv.h
+index 4e87fd14c..8dd9ba2fa 100644
+--- a/drivers/gpu/drm/meson/meson_drv.h
++++ b/drivers/gpu/drm/meson/meson_drv.h
+@@ -11,6 +11,8 @@
+ #include <linux/of.h>
+ #include <linux/regmap.h>
+ 
++#include <drm/drm_crtc.h>
++
+ struct drm_crtc;
+ struct drm_device;
+ struct drm_plane;
+@@ -62,12 +64,36 @@ struct meson_drm {
+ 	struct drm_device *drm;
+ 	struct drm_crtc *crtc;
+ 	struct drm_plane *primary_plane;
++	struct drm_plane *osd2_plane;
+ 	struct drm_plane *overlay_plane;
+ 	struct drm_plane *overlay2_plane;
+ 	void *encoders[MESON_ENC_LAST];
+ 	struct drm_writeback_connector *writeback;
+ 	struct meson_ge2d_dev *ge2d;
+ 
++	/*
++	 * Optional second display pipeline (G12A/G12B/SM1 VIU2).
++	 * Only set up when the VPU node provides the "viu2-vsync" interrupt.
++	 * crtc2 is drm_crtc_index() == 1, VIU2 drives ENCL (MIPI-DSI) while
++	 * VIU1 keeps driving ENCP/ENCI (HDMI/CVBS) with independent timings.
++	 */
++	struct drm_crtc *crtc2;
++	struct drm_plane *viu2_plane;
++	int viu2_vsync_irq;
++	/* dual pipeline output assignment, see meson_dsi_viu()/meson_hdmi_viu() */
++	bool dsi_on_viu2;
++	/* either output may use either VIU, see meson_crtc_viu() */
++	bool flexible_viu;
++	/* VIU2 90/270 degrees rotator exposed (G12B only, experimental) */
++	bool viu2_rotator;
++	u8 canvas_id_viu2_osd1;
++	/* bitmask of CRTCs (BIT(drm_crtc_index)) that requested vsync IRQs */
++	unsigned long vsync_users;
++	/* protects vsync_users and the shared HHI_GCLK_MPEG2 vsync gate */
++	spinlock_t vsync_lock;
++	/* protects VPU_VIU_VENC_MUX_CTRL / VPU_VENCX_CLK_CTRL updates */
++	spinlock_t venc_mux_lock;
++
+ 	const struct meson_drm_soc_limits *limits;
+ 
+ 	/* Components Data */
+@@ -269,6 +295,30 @@ struct meson_drm {
+ 		u16 cm_gamma_b[256];
+ 	} viu;
+ 
++	/* VIU2 shadow registers, applied at VIU2 vsync */
++	struct {
++		bool osd1_enabled;
++		bool osd1_commit;
++		bool rgb2yuv;
++		uint32_t osd1_ctrl_stat;
++		uint32_t osd1_ctrl_stat2;
++		uint32_t osd1_blk0_cfg[5];
++		uint32_t osd1_addr;
++		uint32_t osd1_stride;
++		uint32_t osd1_height;
++		uint32_t vpp_postblend_h_size;
++		/* experimental 90/270 rotator */
++		bool rot_enabled;
++		uint32_t rmif_ctrl1;
++		uint32_t rmif_scope_x;
++		uint32_t rmif_scope_y;
++		uint32_t rot_blk_size;
++		uint32_t rot_lbuf_size;
++		uint32_t rot_fmt_ctrl;
++		uint32_t rot_out_vcrop;
++		uint32_t vpp_ofifo_size;
++	} viu2;
++
+ 	struct {
+ 		unsigned int current_mode;
+ 		bool hdmi_repeat;
+@@ -296,6 +346,57 @@ struct meson_drm {
+ 	} afbcd;
+ };
+ 
++static inline bool meson_has_viu2(struct meson_drm *priv)
++{
++	return priv->viu2_vsync_irq > 0;
++}
++
++/*
++ * Which VIU (== CRTC index) feeds each output in dual pipeline mode when the
++ * assignment is fixed (flexible_viu=0), and the order the connectors are
++ * created in otherwise.
++ * Default: the panel uses VIU1 (CRTC 0, scaler + overlay plane) and HDMI
++ * uses VIU2 (CRTC 1). With dsi_on_viu2=1 it is the other way around, which
++ * gives the panel access to the VIU2 hardware rotator but no scaler.
++ * Without VIU2 everything is on VIU1 as before.
++ *
++ * With flexible_viu (the default) both encoders accept both CRTCs and
++ * userspace decides with each modeset, e.g. HDMI on VIU1 while it is plugged
++ * in and the panel on VIU1 otherwise. The encoders then take the VIU from the
++ * CRTC they are enabled on: meson_crtc_viu().
++ */
++static inline unsigned int meson_dsi_viu(struct meson_drm *priv)
++{
++	return (meson_has_viu2(priv) && priv->dsi_on_viu2) ? 1 : 0;
++}
++
++static inline unsigned int meson_hdmi_viu(struct meson_drm *priv)
++{
++	return (meson_has_viu2(priv) && !priv->dsi_on_viu2) ? 1 : 0;
++}
++
++static inline u32 meson_dsi_possible_crtcs(struct meson_drm *priv)
++{
++	if (meson_has_viu2(priv) && priv->flexible_viu)
++		return BIT(0) | BIT(1);
++
++	return BIT(meson_dsi_viu(priv));
++}
++
++static inline u32 meson_hdmi_possible_crtcs(struct meson_drm *priv)
++{
++	if (meson_has_viu2(priv) && priv->flexible_viu)
++		return BIT(0) | BIT(1);
++
++	return BIT(meson_hdmi_viu(priv));
++}
++
++/* The VIU behind a CRTC: 0 for VIU1 (CRTC 0), 1 for VIU2 (CRTC 1) */
++static inline unsigned int meson_crtc_viu(const struct drm_crtc *crtc)
++{
++	return drm_crtc_index(crtc) ? 1 : 0;
++}
++
+ static inline int meson_vpu_is_compatible(struct meson_drm *priv,
+ 					  enum vpu_compatible family)
+ {
+diff --git a/drivers/gpu/drm/meson/meson_dw_hdmi.c b/drivers/gpu/drm/meson/meson_dw_hdmi.c
+index 112ef6bd9..173f16160 100644
+--- a/drivers/gpu/drm/meson/meson_dw_hdmi.c
++++ b/drivers/gpu/drm/meson/meson_dw_hdmi.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/component.h>
++#include <linux/extcon-provider.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -148,6 +149,13 @@ struct meson_dw_hdmi {
+ 	u32 irq_stat;
+ 	struct dw_hdmi *hdmi;
+ 	struct drm_bridge *bridge;
++	/* HDMI plug state for userspace (Android's WiredAccessoryManager) */
++	struct extcon_dev *extcon;
++};
++
++static const unsigned int meson_dw_hdmi_extcon_cables[] = {
++	EXTCON_DISP_HDMI,
++	EXTCON_NONE,
+ };
+ 
+ static inline int dw_hdmi_is_compatible(struct meson_dw_hdmi *dw_hdmi,
+@@ -328,22 +336,42 @@ static void meson_hdmi_phy_setup_mode(struct meson_dw_hdmi *dw_hdmi,
+ 		}
+ 	} else if (dw_hdmi_is_compatible(dw_hdmi,
+ 					 "amlogic,meson-g12a-dw-hdmi")) {
+-		if (tmds_clock >= 371250) {
+-			/* 5.94Gbps, 3.7125Gbps */
+-			regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL0, 0x37eb65c4);
+-			regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL3, 0x2ab0ff3b);
+-			regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL5, 0x0000080b);
++		/*
++		 * G12A/G12B/SM1 PHY settings per TMDS character rate, from the
++		 * Amlogic 5.4 vendor kernel (hw_g12a.c set_phy_by_mode_g12()),
++		 * which has finer steps than the original mainline table.
++		 */
++		u32 cntl0, cntl5;
++
++		if (tmds_clock >= 594000) {
++			/* 5.94Gbps */
++			cntl0 = 0x37eb76d4;
++			cntl5 = 0x0000080b;
++		} else if (tmds_clock >= 445500) {
++			/* 4.5Gbps */
++			cntl0 = 0x37eb65d4;
++			cntl5 = 0x0000080b;
++		} else if (tmds_clock >= 371250) {
++			/* 3.7125Gbps */
++			cntl0 = 0x37eb65c4;
++			cntl5 = 0x0000080b;
+ 		} else if (tmds_clock >= 297000) {
+ 			/* 2.97Gbps */
+-			regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL0, 0x33eb6262);
+-			regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL3, 0x2ab0ff3b);
+-			regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL5, 0x00000003);
++			cntl0 = 0x33eb6272;
++			cntl5 = 0x00000003;
++		} else if (tmds_clock >= 26973 && tmds_clock <= 27027) {
++			/* 270Mbps: 480p/576p */
++			cntl0 = 0x33eb5252;
++			cntl5 = 0x00000003;
+ 		} else {
+-			/* 1.485Gbps, and below */
+-			regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL0, 0x33eb4242);
+-			regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL3, 0x2ab0ff3b);
+-			regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL5, 0x00000003);
++			/* below 2.97Gbps */
++			cntl0 = 0x33eb4262;
++			cntl5 = 0x00000003;
+ 		}
++
++		regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL0, cntl0);
++		regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL3, 0x2ab0ff3b);
++		regmap_write(priv->hhi, HHI_HDMI_PHY_CNTL5, cntl5);
+ 	}
+ }
+ 
+@@ -599,6 +627,10 @@ static irqreturn_t dw_hdmi_top_thread_irq(int irq, void *dev_id)
+ 		dw_hdmi_setup_rx_sense(dw_hdmi->hdmi, hpd_connected,
+ 				       hpd_connected);
+ 
++		if (dw_hdmi->extcon)
++			extcon_set_state_sync(dw_hdmi->extcon,
++					      EXTCON_DISP_HDMI, hpd_connected);
++
+ 		drm_helper_hpd_irq_event(dw_hdmi->bridge->dev);
+ 		drm_bridge_hpd_notify(dw_hdmi->bridge,
+ 				      hpd_connected ? connector_status_connected
+@@ -877,6 +909,24 @@ static int meson_dw_hdmi_bind(struct device *dev, struct device *master,
+ 	    dw_hdmi_is_compatible(meson_dw_hdmi, "amlogic,meson-g12a-dw-hdmi"))
+ 		dw_plat_data->use_drm_infoframe = true;
+ 
++	/*
++	 * Report the HDMI plug state through extcon (cable "HDMI"), which is how
++	 * Android detects HDMI audio. Optional: the display works without it.
++	 */
++	meson_dw_hdmi->extcon = devm_extcon_dev_allocate(dev,
++						meson_dw_hdmi_extcon_cables);
++	if (IS_ERR(meson_dw_hdmi->extcon)) {
++		dev_warn(dev, "no HDMI extcon: %ld\n",
++			 PTR_ERR(meson_dw_hdmi->extcon));
++		meson_dw_hdmi->extcon = NULL;
++	} else {
++		ret = devm_extcon_dev_register(dev, meson_dw_hdmi->extcon);
++		if (ret) {
++			dev_warn(dev, "failed to register HDMI extcon: %d\n", ret);
++			meson_dw_hdmi->extcon = NULL;
++		}
++	}
++
+ 	platform_set_drvdata(pdev, meson_dw_hdmi);
+ 
+ 	meson_dw_hdmi->hdmi = dw_hdmi_probe(pdev, &meson_dw_hdmi->dw_plat_data);
+@@ -885,6 +935,12 @@ static int meson_dw_hdmi_bind(struct device *dev, struct device *master,
+ 
+ 	meson_dw_hdmi->bridge = of_drm_find_bridge(pdev->dev.of_node);
+ 
++	/* Initial state, for a cable plugged in before boot */
++	if (meson_dw_hdmi->extcon)
++		extcon_set_state_sync(meson_dw_hdmi->extcon, EXTCON_DISP_HDMI,
++				      !!meson_dw_hdmi->data->top_read(meson_dw_hdmi,
++							HDMITX_TOP_STAT0));
++
+ 	DRM_DEBUG_DRIVER("HDMI controller initialized\n");
+ 
+ 	return 0;
+diff --git a/drivers/gpu/drm/meson/meson_encoder_cvbs.c b/drivers/gpu/drm/meson/meson_encoder_cvbs.c
+index dc374bfc5..9018059fa 100644
+--- a/drivers/gpu/drm/meson/meson_encoder_cvbs.c
++++ b/drivers/gpu/drm/meson/meson_encoder_cvbs.c
+@@ -22,6 +22,7 @@
+ 
+ #include "meson_registers.h"
+ #include "meson_vclk.h"
++#include "meson_vpp.h"
+ #include "meson_encoder_cvbs.h"
+ 
+ /* HHI VDAC Registers */
+@@ -167,6 +168,9 @@ static void meson_encoder_cvbs_atomic_enable(struct drm_bridge *bridge,
+ 
+ 	meson_venci_cvbs_mode_set(priv, meson_mode->enci);
+ 
++	/* CVBS is always fed by VIU1 (crtc index 0) */
++	meson_vpp_route_venc(priv, 0, MESON_VENC_SEL_ENCI);
++
+ 	/* Setup 27MHz vclk2 for ENCI and VDAC */
+ 	meson_vclk_setup(priv, MESON_VCLK_TARGET_CVBS,
+ 			 MESON_VCLK_CVBS, MESON_VCLK_CVBS,
+diff --git a/drivers/gpu/drm/meson/meson_encoder_dsi.c b/drivers/gpu/drm/meson/meson_encoder_dsi.c
+index fa13ec4a2..46af1d3b8 100644
+--- a/drivers/gpu/drm/meson/meson_encoder_dsi.c
++++ b/drivers/gpu/drm/meson/meson_encoder_dsi.c
+@@ -21,12 +21,16 @@
+ #include "meson_registers.h"
+ #include "meson_venc.h"
+ #include "meson_vclk.h"
++#include "meson_viu2.h"
++#include "meson_vpp.h"
+ 
+ struct meson_encoder_dsi {
+ 	struct drm_encoder encoder;
+ 	struct drm_bridge bridge;
+ 	struct drm_bridge *next_bridge;
+ 	struct meson_drm *priv;
++	/* the VIU the panel was enabled on, see meson_crtc_viu() */
++	unsigned int viu;
+ };
+ 
+ #define bridge_to_meson_encoder_dsi(x) \
+@@ -50,6 +54,7 @@ static void meson_encoder_dsi_atomic_enable(struct drm_bridge *bridge,
+ 	struct drm_connector_state *conn_state;
+ 	struct drm_crtc_state *crtc_state;
+ 	struct drm_connector *connector;
++	unsigned int viu;
+ 
+ 	connector = drm_atomic_get_new_connector_for_encoder(state, bridge->encoder);
+ 	if (WARN_ON(!connector))
+@@ -63,25 +68,45 @@ static void meson_encoder_dsi_atomic_enable(struct drm_bridge *bridge,
+ 	if (WARN_ON(!crtc_state))
+ 		return;
+ 
++	/* The CRTC of this modeset tells which VIU feeds ENCL */
++	viu = meson_crtc_viu(conn_state->crtc);
++	encoder_dsi->viu = viu;
++
+ 	/* ENCL clock setup is handled by CCF */
+ 
+-	meson_venc_mipi_dsi_mode_set(priv, &crtc_state->adjusted_mode);
++	if (viu == 1) {
++		/*
++		 * ENCL is fed by VIU2: venc.current_mode describes the VIU1
++		 * output (it selects the VIU1 vsync source), keep it intact.
++		 */
++		unsigned int viu1_mode = priv->venc.current_mode;
++
++		meson_venc_mipi_dsi_mode_set(priv, &crtc_state->adjusted_mode);
++		priv->venc.current_mode = viu1_mode;
++	} else {
++		meson_venc_mipi_dsi_mode_set(priv, &crtc_state->adjusted_mode);
++	}
++
++	meson_vpp_route_venc(priv, viu, MESON_VENC_SEL_ENCL);
+ 
+ 	writel_relaxed(0, priv->io_base + _REG(ENCL_VIDEO_EN));
+ 	meson_encl_load_gamma(priv);
+ 
++	/*
++	 * Panel gamma: the CRTC GAMMA_LUT, or the identity table. Load it with
++	 * ENCL stopped: writing the LUT while ENCL runs stalls the port, every
++	 * write times out (~8 s at boot) and the colors come out wrong
++	 * (ROCKNIX "drm/meson: encoder_dsi: load ENCL gamma table while ENCL
++	 * is disabled").
++	 */
++	meson_encl_load_crtc_gamma(priv, crtc_state);
++
+ 	writel_bits_relaxed(ENCL_VIDEO_MODE_ADV_VFIFO_EN, ENCL_VIDEO_MODE_ADV_VFIFO_EN,
+ 			    priv->io_base + _REG(ENCL_VIDEO_MODE_ADV));
+ 	writel_relaxed(0, priv->io_base + _REG(ENCL_TST_EN));
+ 
+-	writel_bits_relaxed(BIT(0), 0, priv->io_base + _REG(VPP_WRAP_OSD1_MATRIX_EN_CTRL));
+-	/*
+-	 * The OSD output is kept in RGB for the panel, so make sure the
+-	 * post-blend YUV->RGB matrix is off too. The vendor u-boot leaves
+-	 * it enabled on some boot paths (e.g. after its off-mode charging
+-	 * screen), which turns the RGB output into wrong colors.
+-	 */
+-	writel_bits_relaxed(BIT(0), 0, priv->io_base + _REG(VPP_POST2_MATRIX_EN_CTRL));
++	/* Select RGB on this VIU without disturbing the other display's CSC. */
++	meson_vpu_set_output_csc(priv, viu, false);
+ 
+ 	writel_relaxed(1, priv->io_base + _REG(ENCL_VIDEO_EN));
+ }
+@@ -95,7 +120,9 @@ static void meson_encoder_dsi_atomic_disable(struct drm_bridge *bridge,
+ 
+ 	writel_relaxed(0, priv->io_base + _REG(ENCL_VIDEO_EN));
+ 
+-	writel_bits_relaxed(BIT(0), BIT(0), priv->io_base + _REG(VPP_WRAP_OSD1_MATRIX_EN_CTRL));
++	/* Give VIU1 back its default YUV output for HDMI/CVBS */
++	if (meson_encoder_dsi->viu == 0)
++		meson_vpu_set_output_csc(priv, 0, true);
+ }
+ 
+ static const struct drm_bridge_funcs meson_encoder_dsi_bridge_funcs = {
+@@ -147,7 +174,9 @@ int meson_encoder_dsi_probe(struct meson_drm *priv)
+ 		return dev_err_probe(priv->dev, ret,
+ 				     "Failed to init DSI encoder\n");
+ 
+-	meson_encoder_dsi->encoder.possible_crtcs = BIT(0);
++	/* One CRTC, or both with flexible_viu: see meson_dsi_viu() */
++	meson_encoder_dsi->encoder.possible_crtcs = meson_dsi_possible_crtcs(priv);
++	meson_encoder_dsi->viu = meson_dsi_viu(priv);
+ 
+ 	/* Attach DSI Encoder Bridge to Encoder */
+ 	ret = drm_bridge_attach(&meson_encoder_dsi->encoder, &meson_encoder_dsi->bridge, NULL, 0);
+diff --git a/drivers/gpu/drm/meson/meson_encoder_hdmi.c b/drivers/gpu/drm/meson/meson_encoder_hdmi.c
+index 4909361c0..181f7eca2 100644
+--- a/drivers/gpu/drm/meson/meson_encoder_hdmi.c
++++ b/drivers/gpu/drm/meson/meson_encoder_hdmi.c
+@@ -35,6 +35,8 @@
+ #include "meson_registers.h"
+ #include "meson_vclk.h"
+ #include "meson_venc.h"
++#include "meson_vpp.h"
++#include "meson_viu2.h"
+ #include "meson_encoder_hdmi.h"
+ 
+ struct meson_encoder_hdmi {
+@@ -123,6 +125,17 @@ static void meson_encoder_hdmi_detach(struct drm_bridge *bridge)
+ 	encoder_hdmi->cec_notifier = NULL;
+ }
+ 
++/*
++ * CEA modes missing from the VENC VIC tables (e.g. 640x480p60 VIC 1,
++ * 720p100/120, 1080p100/120) are still progressive CEA timings: drive them
++ * with the generic (DMT) VENC timing generator and HDMI PLL, the way the
++ * Amlogic BSP supports them. The AVI InfoFrame still carries the real VIC.
++ */
++static bool meson_encoder_hdmi_use_dmt(int vic)
++{
++	return !vic || !meson_venc_hdmi_supported_vic(vic);
++}
++
+ static void meson_encoder_hdmi_set_vclk(struct meson_encoder_hdmi *encoder_hdmi,
+ 					const struct drm_display_mode *mode)
+ {
+@@ -154,7 +167,7 @@ static void meson_encoder_hdmi_set_vclk(struct meson_encoder_hdmi *encoder_hdmi,
+ 	else
+ 		phy_freq = vclk_freq * 10;
+ 
+-	if (!vic) {
++	if (meson_encoder_hdmi_use_dmt(vic)) {
+ 		meson_vclk_setup(priv, MESON_VCLK_TARGET_DMT, phy_freq,
+ 				 vclk_freq, vclk_freq, vclk_freq, false);
+ 		return;
+@@ -227,16 +240,18 @@ static enum drm_mode_status meson_encoder_hdmi_mode_valid(struct drm_bridge *bri
+ 	    !drm_mode_is_420_also(display_info, mode))
+ 		return MODE_BAD;
+ 
+-	/* Check against non-VIC supported modes */
+-	if (!vic) {
++	/*
++	 * Check against non-VIC supported modes, including progressive CEA
++	 * VICs not in the VENC tables (interlaced ones are rejected by
++	 * meson_venc_hdmi_supported_mode()).
++	 */
++	if (meson_encoder_hdmi_use_dmt(vic)) {
+ 		status = meson_venc_hdmi_supported_mode(mode);
+ 		if (status != MODE_OK)
+ 			return status;
+ 
+ 		return meson_vclk_dmt_supported_freq(priv, clock);
+-	/* Check against supported VIC modes */
+-	} else if (!meson_venc_hdmi_supported_vic(vic))
+-		return MODE_BAD;
++	}
+ 
+ 	vclk_freq = clock;
+ 
+@@ -311,6 +326,7 @@ static void meson_encoder_hdmi_atomic_enable(struct drm_bridge *bridge,
+ 	struct drm_connector *connector;
+ 	bool yuv420_mode = false;
+ 	bool yuv422_mode = false;
++	unsigned int viu;
+ 	int vic;
+ 
+ 	connector = drm_atomic_get_new_connector_for_encoder(state, bridge->encoder);
+@@ -325,6 +341,9 @@ static void meson_encoder_hdmi_atomic_enable(struct drm_bridge *bridge,
+ 	if (WARN_ON(!crtc_state))
+ 		return;
+ 
++	/* The CRTC of this modeset tells which VIU feeds HDMI */
++	viu = meson_crtc_viu(conn_state->crtc);
++
+ 	/*
+ 	 * D7: latch output_bus_fmt from THIS commit's bridge state here
+ 	 * (guaranteed a real apply), not in atomic_check() -- see
+@@ -358,7 +377,26 @@ static void meson_encoder_hdmi_atomic_enable(struct drm_bridge *bridge,
+ 	}
+ 
+ 	/* VENC + VENC-DVI Mode setup */
+-	meson_venc_hdmi_mode_set(priv, vic, ycrcb_map, yuv420_mode, yuv422_mode, mode);
++	if (viu == 1) {
++		/*
++		 * ENCP is fed by VIU2: venc.current_mode describes the VIU1
++		 * output (it selects the VIU1 vsync source), keep it intact.
++		 */
++		unsigned int viu1_mode = priv->venc.current_mode;
++
++		meson_venc_hdmi_mode_set(priv, vic, ycrcb_map, yuv420_mode,
++					 yuv422_mode, mode);
++		priv->venc.current_mode = viu1_mode;
++	} else {
++		meson_venc_hdmi_mode_set(priv, vic, ycrcb_map, yuv420_mode,
++					 yuv422_mode, mode);
++	}
++
++	meson_vpp_route_venc(priv, viu, priv->venc.hdmi_use_enci ?
++			     MESON_VENC_SEL_ENCI : MESON_VENC_SEL_ENCP);
++
++	/* HDMI is sent as YUV: enable the RGB->YUV matrix of our VIU */
++	meson_vpu_set_output_csc(priv, viu, true);
+ 
+ 	/* VCLK Set clock */
+ 	meson_encoder_hdmi_set_vclk(encoder_hdmi, mode);
+@@ -600,7 +638,13 @@ meson_encoder_hdmi_get_inp_bus_fmts(struct drm_bridge *bridge,
+ 	 */
+ 	bool is_dblclk_mode = crtc_state->adjusted_mode.flags & DRM_MODE_FLAG_DBLCLK;
+ 	bool sink_supports_10bit = display_info && display_info->bpc >= 10;
+-	bool req_10bit = sink_supports_10bit && !is_dblclk_mode &&
++	/*
++	 * The VIU2 OSD path has no VPP (dither, 10-bit post blend): 8 bits
++	 * only while HDMI is on the VIU2 CRTC. With flexible_viu the max_bpc
++	 * property goes to 10 because HDMI may also be put on VIU1.
++	 */
++	bool on_viu2 = meson_has_viu2(priv) && meson_crtc_viu(crtc_state->crtc);
++	bool req_10bit = sink_supports_10bit && !is_dblclk_mode && !on_viu2 &&
+ 		conn_state->max_requested_bpc >= 10;
+ 	bool ten_bit_ok = req_10bit &&
+ 		meson_encoder_hdmi_bus_fmt_fits_tmds(&crtc_state->adjusted_mode,
+@@ -983,7 +1027,8 @@ int meson_encoder_hdmi_probe(struct meson_drm *priv)
+ 		goto err_put_node;
+ 	}
+ 
+-	meson_encoder_hdmi->encoder.possible_crtcs = BIT(0);
++	/* One CRTC, or both with flexible_viu: see meson_hdmi_viu() */
++	meson_encoder_hdmi->encoder.possible_crtcs = meson_hdmi_possible_crtcs(priv);
+ 
+ 	/* Attach HDMI Encoder Bridge to Encoder */
+ 	ret = drm_bridge_attach(&meson_encoder_hdmi->encoder, &meson_encoder_hdmi->bridge, NULL,
+@@ -1063,7 +1108,14 @@ int meson_encoder_hdmi_probe(struct meson_drm *priv)
+ 	 * value unchanged (DC-001c). (Matches the lineage-A s805x-dc001 tip; the
+ 	 * cited lineage-B SHA range omitted it.)
+ 	 */
+-	drm_connector_attach_max_bpc_property(meson_encoder_hdmi->connector, 8, 10);
++	/*
++	 * HDMI on the VIU2 pipeline (dual display, meson_hdmi_viu() == 1): the
++	 * VIU2 OSD path has no VPP (dither, 10-bit post blend), keep 8 bits.
++	 * When HDMI can reach VIU1 the limit is 10, and get_inp_bus_fmts
++	 * refuses the 10-bit formats while HDMI is on VIU2.
++	 */
++	drm_connector_attach_max_bpc_property(meson_encoder_hdmi->connector, 8,
++			meson_hdmi_possible_crtcs(priv) & BIT(0) ? 10 : 8);
+ 
+ 	/*
+ 	 * VRR-001d: expose vrr_capable so userspace can tell whether this sink
+@@ -1088,6 +1140,13 @@ int meson_encoder_hdmi_probe(struct meson_drm *priv)
+ 					 &meson_encoder_hdmi->conn_helper);
+ 	}
+ 
++	/*
++	 * "content type" connector property: "Game" sets IT content type Game
++	 * in the AVI InfoFrame and requests ALLM from capable sinks, so TVs
++	 * switch to their low latency mode (Amlogic BSP: SET_CT_GAME/allm_mode).
++	 */
++	drm_connector_attach_content_type_property(meson_encoder_hdmi->connector);
++
+ 	/* Handle this here until handled by drm_bridge_connector_init() */
+ 	meson_encoder_hdmi->connector->ycbcr_420_allowed = true;
+ 
+@@ -1119,6 +1178,24 @@ err_put_node:
+ 	return ret;
+ }
+ 
++/*
++ * Called after drm_mode_config_reset(): default the HDMI content type to
++ * "Game" when requested, this is a gaming device. Userspace can still
++ * change it through the "content type" property.
++ */
++void meson_encoder_hdmi_set_defaults(struct meson_drm *priv, bool game)
++{
++	struct meson_encoder_hdmi *meson_encoder_hdmi = priv->encoders[MESON_ENC_HDMI];
++
++	if (!meson_encoder_hdmi || !meson_encoder_hdmi->connector ||
++	    !meson_encoder_hdmi->connector->state)
++		return;
++
++	if (game)
++		meson_encoder_hdmi->connector->state->content_type =
++			DRM_MODE_CONTENT_TYPE_GAME;
++}
++
+ void meson_encoder_hdmi_remove(struct meson_drm *priv)
+ {
+ 	struct meson_encoder_hdmi *meson_encoder_hdmi;
+diff --git a/drivers/gpu/drm/meson/meson_encoder_hdmi.h b/drivers/gpu/drm/meson/meson_encoder_hdmi.h
+index fd5485875..04388888a 100644
+--- a/drivers/gpu/drm/meson/meson_encoder_hdmi.h
++++ b/drivers/gpu/drm/meson/meson_encoder_hdmi.h
+@@ -9,5 +9,6 @@
+ 
+ int meson_encoder_hdmi_probe(struct meson_drm *priv);
+ void meson_encoder_hdmi_remove(struct meson_drm *priv);
++void meson_encoder_hdmi_set_defaults(struct meson_drm *priv, bool game);
+ 
+ #endif /* __MESON_ENCODER_HDMI_H */
+diff --git a/drivers/gpu/drm/meson/meson_overlay.c b/drivers/gpu/drm/meson/meson_overlay.c
+index 29becc7b9..ceab7d24f 100644
+--- a/drivers/gpu/drm/meson/meson_overlay.c
++++ b/drivers/gpu/drm/meson/meson_overlay.c
+@@ -1559,7 +1559,8 @@ int meson_overlay_create(struct meson_drm *priv)
+ 	meson_overlay->priv = priv;
+ 	plane = &meson_overlay->base;
+ 
+-	drm_universal_plane_init(priv->drm, plane, 0xFF,
++	/* VIU1 layers can only be used by the VIU1 CRTC (index 0) */
++	drm_universal_plane_init(priv->drm, plane, BIT(0),
+ 				 &meson_overlay_funcs,
+ 				 supported_drm_formats,
+ 				 ARRAY_SIZE(supported_drm_formats),
+diff --git a/drivers/gpu/drm/meson/meson_overlay2.c b/drivers/gpu/drm/meson/meson_overlay2.c
+index b3867ab59..723c78c79 100644
+--- a/drivers/gpu/drm/meson/meson_overlay2.c
++++ b/drivers/gpu/drm/meson/meson_overlay2.c
+@@ -641,7 +641,7 @@ int meson_overlay2_create(struct meson_drm *priv)
+ 	plane = &meson_overlay2->base;
+ 
+ 	/* #29: return value used to go unchecked. */
+-	ret = drm_universal_plane_init(priv->drm, plane, 0xFF,
++	ret = drm_universal_plane_init(priv->drm, plane, BIT(0), /* VIU1 CRTC only */
+ 					&meson_overlay2_funcs,
+ 					supported_drm_formats,
+ 					ARRAY_SIZE(supported_drm_formats),
+diff --git a/drivers/gpu/drm/meson/meson_plane.c b/drivers/gpu/drm/meson/meson_plane.c
+index 5f629feb5..039aaabf2 100644
+--- a/drivers/gpu/drm/meson/meson_plane.c
++++ b/drivers/gpu/drm/meson/meson_plane.c
+@@ -52,6 +52,12 @@ static int meson_plane_atomic_check(struct drm_plane *plane,
+ 	if (IS_ERR(crtc_state))
+ 		return PTR_ERR(crtc_state);
+ 
++	/* The AFBC decoder can't be combined with a reversed OSD read */
++	if (new_plane_state->fb &&
++	    new_plane_state->fb->modifier != DRM_FORMAT_MOD_LINEAR &&
++	    (new_plane_state->rotation & ~DRM_MODE_ROTATE_0))
++		return -EINVAL;
++
+ 	/*
+ 	 * Allow :
+ 	 * - Upscaling up to 5x, vertical and horizontal
+@@ -213,6 +219,12 @@ static void meson_plane_atomic_update(struct drm_plane *plane,
+ 		}
+ 	}
+ 
++	/* 180 degrees rotation / mirroring (G12A+) */
++	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A) &&
++	    !priv->viu.osd1_afbcd)
++		priv->viu.osd1_blk0_cfg[0] |=
++			meson_osd_reverse_bits(new_state->rotation);
++
+ 	switch (fb->format->format) {
+ 	case DRM_FORMAT_XRGB8888:
+ 	case DRM_FORMAT_XBGR8888:
+@@ -225,8 +237,13 @@ static void meson_plane_atomic_update(struct drm_plane *plane,
+ 	case DRM_FORMAT_ABGR8888:
+ 	case DRM_FORMAT_RGBA8888:
+ 	case DRM_FORMAT_BGRA8888:
+-		/* For ARGB variants, use the pixel's alpha */
+-		priv->viu.osd1_ctrl_stat2 &= ~OSD_REPLACE_EN;
++		/* Opaque layers must ignore undefined alpha in RGBA buffers.
++		 * Global plane alpha remains applied by CTRL_STAT.
++		 */
++		if (new_state->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
++			priv->viu.osd1_ctrl_stat2 |= OSD_REPLACE_EN;
++		else
++			priv->viu.osd1_ctrl_stat2 &= ~OSD_REPLACE_EN;
+ 		break;
+ 	}
+ 
+@@ -546,7 +563,11 @@ int meson_plane_create(struct meson_drm *priv)
+ 	else if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A))
+ 		format_modifiers = format_modifiers_afbc_g12a;
+ 
+-	ret = drm_universal_plane_init(priv->drm, plane, 0xFF,
++	/*
++	 * VIU1 layers can only be used by the VIU1 CRTC (index 0); without
++	 * VIU2 there is a single CRTC anyway.
++	 */
++	ret = drm_universal_plane_init(priv->drm, plane, BIT(0),
+ 					&meson_plane_funcs,
+ 					supported_drm_formats,
+ 					ARRAY_SIZE(supported_drm_formats),
+@@ -561,6 +582,17 @@ int meson_plane_create(struct meson_drm *priv)
+ 
+ 	drm_plane_create_alpha_property(plane);
+ 
++	drm_plane_create_blend_mode_property(plane,
++					     BIT(DRM_MODE_BLEND_PIXEL_NONE) |
++					     BIT(DRM_MODE_BLEND_PREMULTI));
++
++	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A))
++		drm_plane_create_rotation_property(plane, DRM_MODE_ROTATE_0,
++						   DRM_MODE_ROTATE_0 |
++						   DRM_MODE_ROTATE_180 |
++						   DRM_MODE_REFLECT_X |
++						   DRM_MODE_REFLECT_Y);
++
+ 	/* OSD1 z-order is mutable on G12A+ across the full [0,3] plane space:
+ 	 * swappable with OSD2 via the OSD blender (stage 1) and orderable against
+ 	 * the video group via the VPP post-blend ports (stage 2). Default 2 places
+diff --git a/drivers/gpu/drm/meson/meson_plane2.c b/drivers/gpu/drm/meson/meson_plane2.c
+index 32f43a216..8ce206d5e 100644
+--- a/drivers/gpu/drm/meson/meson_plane2.c
++++ b/drivers/gpu/drm/meson/meson_plane2.c
+@@ -171,8 +171,13 @@ static void meson_plane2_atomic_update(struct drm_plane *plane,
+ 	case DRM_FORMAT_ABGR8888:
+ 	case DRM_FORMAT_RGBA8888:
+ 	case DRM_FORMAT_BGRA8888:
+-		/* For A formats, use the pixel's alpha */
+-		priv->viu.osd2_ctrl_stat2 &= ~OSD_REPLACE_EN;
++		/* Opaque layers must ignore undefined alpha in RGBA buffers.
++		 * Global plane alpha remains applied by CTRL_STAT.
++		 */
++		if (new_state->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
++			priv->viu.osd2_ctrl_stat2 |= OSD_REPLACE_EN;
++		else
++			priv->viu.osd2_ctrl_stat2 &= ~OSD_REPLACE_EN;
+ 		break;
+ 	}
+ 
+@@ -391,7 +396,7 @@ int meson_plane2_create(struct meson_drm *priv)
+ 
+ 	/* #29: return value used to go unchecked (matches the pre-existing
+ 	 * pattern in meson_plane.c's meson_plane_create()). */
+-	ret = drm_universal_plane_init(priv->drm, plane, 0xFF,
++	ret = drm_universal_plane_init(priv->drm, plane, BIT(0), /* VIU1 CRTC only */
+ 					&meson_plane2_funcs,
+ 					supported_drm_formats,
+ 					ARRAY_SIZE(supported_drm_formats),
+@@ -435,5 +440,7 @@ int meson_plane2_create(struct meson_drm *priv)
+ 	else
+ 		drm_plane_create_zpos_immutable_property(plane, 2);
+ 
++	priv->osd2_plane = plane;
++
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/meson/meson_registers.h b/drivers/gpu/drm/meson/meson_registers.h
+index ac4c56b96..b3a312f5a 100644
+--- a/drivers/gpu/drm/meson/meson_registers.h
++++ b/drivers/gpu/drm/meson/meson_registers.h
+@@ -2040,6 +2040,21 @@
+ #define MALI_AFBCD_TOP_CTRL 0x1a0f
+ #define		MALI_AFBCD_MANUAL_RESET		BIT(23)
+ 
++/* G12A/B post-blend matrix (ROCKNIX: disabled for the RGB panel) */
++#define VPP_POST2_MATRIX_COEF00_01 0x39a0
++#define VPP_POST2_MATRIX_COEF02_10 0x39a1
++#define VPP_POST2_MATRIX_COEF11_12 0x39a2
++#define VPP_POST2_MATRIX_COEF20_21 0x39a3
++#define VPP_POST2_MATRIX_COEF22 0x39a4
++#define VPP_POST2_MATRIX_COEF13_14 0x39a5
++#define VPP_POST2_MATRIX_COEF23_24 0x39a6
++#define VPP_POST2_MATRIX_COEF15_25 0x39a7
++#define VPP_POST2_MATRIX_CLIP 0x39a8
++#define VPP_POST2_MATRIX_OFFSET0_1 0x39a9
++#define VPP_POST2_MATRIX_OFFSET2 0x39aa
++#define VPP_POST2_MATRIX_PRE_OFFSET0_1 0x39ab
++#define VPP_POST2_MATRIX_PRE_OFFSET2 0x39ac
++#define VPP_POST2_MATRIX_EN_CTRL 0x39ad
+ #define VIU_OSD_BLEND_CTRL 0x39b0
+ #define		VIU_OSD_BLEND_REORDER(dest, src)      ((src) << (dest * 4))
+ #define		VIU_OSD_BLEND_DIN_EN(bits)            ((bits & 0xf) << 20)
+@@ -2121,4 +2136,71 @@
+ #define VPP_RDARB_MODE 0x3978
+ #define VPP_RDARB_REQEN_SLV 0x3979
+ 
++/*
++ * G12A/G12B/SM1 VIU2 : second, independent OSD scanout path.
++ * Register map taken from the Amlogic BSP (osd_reg.h).
++ * Note: the VIU2_OSD1_* defines above are the GXBB layout; on G12 the
++ * single VIU2 OSD sits at the former VIU2_OSD2 offsets (0x1e30).
++ * VIU2 has a single OSD layer, no scaler, no blender and its own
++ * RGB->YUV matrix; its output is routed to a VENC through the
++ * VIU2_SEL_VENC field of VPU_VIU_VENC_MUX_CTRL.
++ */
++#define G12A_VIU2_MISC_CTRL0 0x1e06
++#define G12A_VIU2_VPP_INT_LINE_NUM 0x1e20	/* G12A location, not 0x1920 */
++#define G12A_VIU2_VPP_MISC 0x1e26		/* G12A location, not 0x1926 */
++#define G12A_VIU2_VPP_OFIFO_SIZE 0x1e27	/* G12A location, not 0x1927 */
++#define G12A_VIU2_OSD1_CTRL_STAT 0x1e30
++#define G12A_VIU2_OSD1_COLOR_ADDR 0x1e31
++#define G12A_VIU2_OSD1_COLOR 0x1e32
++#define G12A_VIU2_OSD1_TCOLOR_AG0 0x1e37
++#define G12A_VIU2_OSD1_TCOLOR_AG1 0x1e38
++#define G12A_VIU2_OSD1_TCOLOR_AG2 0x1e39
++#define G12A_VIU2_OSD1_TCOLOR_AG3 0x1e3a
++#define G12A_VIU2_OSD1_BLK0_CFG_W0 0x1e3b
++#define G12A_VIU2_OSD1_BLK0_CFG_W1 0x1e3c
++#define G12A_VIU2_OSD1_BLK0_CFG_W2 0x1e3d
++#define G12A_VIU2_OSD1_BLK0_CFG_W3 0x1e3e
++#define G12A_VIU2_OSD1_FIFO_CTRL_STAT 0x1e4b
++#define G12A_VIU2_OSD1_TEST_RDDATA 0x1e4c
++#define G12A_VIU2_OSD1_CTRL_STAT2 0x1e4d
++#define G12A_VIU2_OSD1_PROT_CTRL 0x1e4e
++#define G12A_VIU2_OSD1_MALI_UNPACK_CTRL 0x1e4f
++#define G12A_VIU2_OSD1_DIMM_CTRL 0x1e50
++#define G12A_VIU2_OSD1_BLK0_CFG_W4 0x1e64
++#define G12A_VIU2_OSD1_BLK1_CFG_W4 0x1e65
++#define G12A_VIU2_OSD1_BLK2_CFG_W4 0x1e66
++#define G12A_VIU2_OSD1_MATRIX_COEF00_01 0x1e70
++#define G12A_VIU2_OSD1_MATRIX_COEF02_10 0x1e71
++#define G12A_VIU2_OSD1_MATRIX_COEF11_12 0x1e72
++#define G12A_VIU2_OSD1_MATRIX_COEF20_21 0x1e73
++#define G12A_VIU2_OSD1_MATRIX_COEF22 0x1e74
++#define G12A_VIU2_OSD1_MATRIX_COEF13_14 0x1e75
++#define G12A_VIU2_OSD1_MATRIX_COEF23_24 0x1e76
++#define G12A_VIU2_OSD1_MATRIX_COEF15_25 0x1e77
++#define G12A_VIU2_OSD1_MATRIX_CLIP 0x1e78
++#define G12A_VIU2_OSD1_MATRIX_OFFSET0_1 0x1e79
++#define G12A_VIU2_OSD1_MATRIX_OFFSET2 0x1e7a
++#define G12A_VIU2_OSD1_MATRIX_PRE_OFFSET0_1 0x1e7b
++#define G12A_VIU2_OSD1_MATRIX_PRE_OFFSET2 0x1e7c
++#define G12A_VIU2_OSD1_MATRIX_EN_CTRL 0x1e7d
++#define G12A_VIU2_RMIF_CTRL1 0x1e81
++#define G12A_VIU2_RMIF_SCOPE_X 0x1e83
++#define G12A_VIU2_RMIF_SCOPE_Y 0x1e84
++#define G12A_VIU2_ROT_BLK_SIZE 0x1e85
++#define G12A_VIU2_ROT_LBUF_SIZE 0x1e86
++#define G12A_VIU2_ROT_FMT_CTRL 0x1e87
++#define G12A_VIU2_ROT_OUT_VCROP 0x1e89
++
++/*
++ * VENC interface clock domain select: one bit per encoder,
++ * 0 = clocked from the VIU1 domain, 1 = clocked from the VIU2 domain.
++ */
++#define VPU_VENCX_CLK_CTRL 0x2785
++#define		VENCX_CLK_ENCP_SEL_VIU2		BIT(0)
++#define		VENCX_CLK_ENCL_SEL_VIU2		BIT(1)
++#define		VENCX_CLK_ENCI_SEL_VIU2		BIT(2)
++
++/* VPU_CLK_GATE bits gating the VIU2 clocks (BSP osd_vpu_power_on_viu2) */
++#define		VPU_CLK_GATE_VIU2		GENMASK(17, 16)
++
+ #endif /* __MESON_REGISTERS_H */
+diff --git a/drivers/gpu/drm/meson/meson_venc.c b/drivers/gpu/drm/meson/meson_venc.c
+index 3d520f6ea..d03a58a6a 100644
+--- a/drivers/gpu/drm/meson/meson_venc.c
++++ b/drivers/gpu/drm/meson/meson_venc.c
+@@ -9,6 +9,10 @@
+ #include <linux/export.h>
+ #include <linux/iopoll.h>
+ 
++#include <drm/drm_atomic.h>
++#include <drm/drm_color_mgmt.h>
++#include <drm/drm_crtc.h>
++#include <drm/drm_encoder.h>
+ #include <drm/drm_modes.h>
+ 
+ #include "meson_drv.h"
+@@ -1619,8 +1623,39 @@ static unsigned short meson_encl_gamma_table[256] = {
+ 	960, 964, 968, 972, 976, 980, 984, 988, 992, 996, 1000, 1004, 1008, 1012, 1016, 1020,
+ };
+ 
+-static void meson_encl_set_gamma_table(struct meson_drm *priv, u16 *data,
+-				       u32 rgb_mask)
++/*
++ * Print, once, what the ENCL gamma port depends on when it does not answer.
++ * With the VIU2 pipeline on (6.18, RGB10 Max 3 Pro) every write timed out,
++ * which made each panel enable take ~15 s; this is what to compare against
++ * a boot without VIU2.
++ */
++static void meson_encl_gamma_diag(struct meson_drm *priv, const char *what)
++{
++	static bool done;
++	unsigned int viid_div = 0, viid_cntl = 0, clk_cntl2 = 0;
++
++	if (done)
++		return;
++	done = true;
++	regmap_read(priv->hhi, 0x4a << 2, &viid_div);
++	regmap_read(priv->hhi, 0x4b << 2, &viid_cntl);
++	regmap_read(priv->hhi, 0x65 << 2, &clk_cntl2);
++	dev_warn(priv->dev,
++		 "ENCL gamma port: %s timeout; panel gamma left off. L_GAMMA_CNTL_PORT=%#x ENCL_VIDEO_EN=%#x VIU_VENC_MUX=%#x VENCX_CLK_CTRL=%#x VIID_CLK_DIV=%#x VIID_CLK_CNTL=%#x VID_CLK_CNTL2=%#x\n",
++		 what,
++		 readl_relaxed(priv->io_base + _REG(L_GAMMA_CNTL_PORT)),
++		 readl_relaxed(priv->io_base + _REG(ENCL_VIDEO_EN)),
++		 readl_relaxed(priv->io_base + _REG(VPU_VIU_VENC_MUX_CTRL)),
++		 readl_relaxed(priv->io_base + _REG(VPU_VENCX_CLK_CTRL)),
++		 viid_div, viid_cntl, clk_cntl2);
++}
++
++/*
++ * Returns 0 or -ETIMEDOUT. On the first timeout give up on the table: a port
++ * that does not answer would otherwise cost 256 x 10 ms per colour.
++ */
++static int meson_encl_set_gamma_table(struct meson_drm *priv, u16 *data,
++				      u32 rgb_mask)
+ {
+ 	int i, ret;
+ 	u32 reg;
+@@ -1630,8 +1665,10 @@ static void meson_encl_set_gamma_table(struct meson_drm *priv, u16 *data,
+ 
+ 	ret = readl_relaxed_poll_timeout(priv->io_base + _REG(L_GAMMA_CNTL_PORT),
+ 					 reg, reg & L_GAMMA_CNTL_PORT_ADR_RDY, 10, 10000);
+-	if (ret)
+-		pr_warn("%s: GAMMA ADR_RDY timeout\n", __func__);
++	if (ret) {
++		meson_encl_gamma_diag(priv, "ADR_RDY");
++		return ret;
++	}
+ 
+ 	writel_relaxed(L_GAMMA_ADDR_PORT_AUTO_INC | rgb_mask |
+ 		       FIELD_PREP(L_GAMMA_ADDR_PORT_ADDR, 0),
+@@ -1641,32 +1678,110 @@ static void meson_encl_set_gamma_table(struct meson_drm *priv, u16 *data,
+ 		ret = readl_relaxed_poll_timeout(priv->io_base + _REG(L_GAMMA_CNTL_PORT),
+ 						 reg, reg & L_GAMMA_CNTL_PORT_WR_RDY,
+ 						 10, 10000);
+-		if (ret)
+-			pr_warn_once("%s: GAMMA WR_RDY timeout\n", __func__);
++		if (ret) {
++			meson_encl_gamma_diag(priv, "WR_RDY");
++			return ret;
++		}
+ 
+ 		writel_relaxed(data[i], priv->io_base + _REG(L_GAMMA_DATA_PORT));
+ 	}
+ 
+ 	ret = readl_relaxed_poll_timeout(priv->io_base + _REG(L_GAMMA_CNTL_PORT),
+ 					 reg, reg & L_GAMMA_CNTL_PORT_ADR_RDY, 10, 10000);
+-	if (ret)
+-		pr_warn("%s: GAMMA ADR_RDY timeout\n", __func__);
++	if (ret) {
++		meson_encl_gamma_diag(priv, "ADR_RDY (end)");
++		return ret;
++	}
+ 
+ 	writel_relaxed(L_GAMMA_ADDR_PORT_AUTO_INC | rgb_mask |
+ 		       FIELD_PREP(L_GAMMA_ADDR_PORT_ADDR, 0x23),
+ 		       priv->io_base + _REG(L_GAMMA_ADDR_PORT));
++	return 0;
+ }
+ 
+ void meson_encl_load_gamma(struct meson_drm *priv)
+ {
+-	meson_encl_set_gamma_table(priv, meson_encl_gamma_table, L_GAMMA_ADDR_PORT_SEL_R);
+-	meson_encl_set_gamma_table(priv, meson_encl_gamma_table, L_GAMMA_ADDR_PORT_SEL_G);
+-	meson_encl_set_gamma_table(priv, meson_encl_gamma_table, L_GAMMA_ADDR_PORT_SEL_B);
++	if (meson_encl_set_gamma_table(priv, meson_encl_gamma_table, L_GAMMA_ADDR_PORT_SEL_R) ||
++	    meson_encl_set_gamma_table(priv, meson_encl_gamma_table, L_GAMMA_ADDR_PORT_SEL_G) ||
++	    meson_encl_set_gamma_table(priv, meson_encl_gamma_table, L_GAMMA_ADDR_PORT_SEL_B))
++		return;	/* gamma stays off (bypass) rather than half loaded */
+ 
+ 	writel_bits_relaxed(L_GAMMA_CNTL_PORT_EN, L_GAMMA_CNTL_PORT_EN,
+ 			    priv->io_base + _REG(L_GAMMA_CNTL_PORT));
+ }
+ 
++/*
++ * Load a DRM GAMMA_LUT (any size >= 2, resampled to the 256 entries of each
++ * ENCL gamma table, 16 -> 10 bits) or the identity table when lut is NULL.
++ * Lets userspace do panel colour correction / night light for free.
++ */
++void meson_encl_load_gamma_lut(struct meson_drm *priv,
++			       const struct drm_color_lut *lut,
++			       unsigned int size)
++{
++	static const u32 sel[3] = {
++		L_GAMMA_ADDR_PORT_SEL_R,
++		L_GAMMA_ADDR_PORT_SEL_G,
++		L_GAMMA_ADDR_PORT_SEL_B,
++	};
++	u16 table[256];
++	unsigned int c, i;
++
++	if (!lut || size < 2) {
++		meson_encl_load_gamma(priv);
++		return;
++	}
++
++	for (c = 0; c < 3; c++) {
++		for (i = 0; i < 256; i++) {
++			const struct drm_color_lut *e = &lut[i * (size - 1) / 255];
++			u16 v = c == 0 ? e->red : (c == 1 ? e->green : e->blue);
++
++			table[i] = v >> 6;
++		}
++		if (meson_encl_set_gamma_table(priv, table, sel[c]))
++			return;	/* gamma stays off (bypass) */
++	}
++
++	writel_bits_relaxed(L_GAMMA_CNTL_PORT_EN, L_GAMMA_CNTL_PORT_EN,
++			    priv->io_base + _REG(L_GAMMA_CNTL_PORT));
++}
++
++/* Load the gamma LUT of a CRTC state into ENCL */
++void meson_encl_load_crtc_gamma(struct meson_drm *priv,
++				const struct drm_crtc_state *crtc_state)
++{
++	const struct drm_property_blob *blob = crtc_state->gamma_lut;
++
++	meson_encl_load_gamma_lut(priv, blob ? blob->data : NULL,
++				  blob ? drm_color_lut_size(blob) : 0);
++}
++
++/*
++ * Called from CRTC atomic_flush: apply a GAMMA_LUT change on the CRTC driving
++ * the panel without a modeset (on modeset the DSI encoder enable loads it).
++ */
++void meson_encl_crtc_gamma_flush(struct meson_drm *priv, struct drm_crtc *crtc,
++				 struct drm_atomic_state *state)
++{
++	struct drm_crtc_state *crtc_state =
++		drm_atomic_get_new_crtc_state(state, crtc);
++
++	/* Only for the CRTC that drives the panel in this state (the
++	 * drm_encoder is the first member of struct meson_encoder_dsi)
++	 */
++	if (!priv->encoders[MESON_ENC_DSI] ||
++	    !(crtc_state->encoder_mask &
++	      drm_encoder_mask(priv->encoders[MESON_ENC_DSI])))
++		return;
++
++	if (!crtc_state->active || !crtc_state->color_mgmt_changed ||
++	    drm_atomic_crtc_needs_modeset(crtc_state))
++		return;
++
++	meson_encl_load_crtc_gamma(priv, crtc_state);
++}
++
+ void meson_venc_mipi_dsi_mode_set(struct meson_drm *priv,
+ 				  const struct drm_display_mode *mode)
+ {
+@@ -1998,15 +2113,35 @@ void meson_venc_enable_vsync(struct meson_drm *priv)
+ 		writel_relaxed(VENC_INTCTRL_ENCI_LNRST_INT_EN,
+ 			       priv->io_base + _REG(VENC_INTCTRL));
+ 	}
+-	regmap_update_bits(priv->hhi, HHI_GCLK_MPEG2, BIT(25), BIT(25));
++	meson_venc_vsync_gate(priv, BIT(0), true);
+ }
+ 
+ void meson_venc_disable_vsync(struct meson_drm *priv)
+ {
+-	regmap_update_bits(priv->hhi, HHI_GCLK_MPEG2, BIT(25), 0);
++	meson_venc_vsync_gate(priv, BIT(0), false);
+ 	writel_relaxed(0, priv->io_base + _REG(VENC_INTCTRL));
+ }
+ 
++/*
++ * HHI_GCLK_MPEG2 bit 25 gates the VPU interrupt logic shared by the VIU1 and
++ * VIU2 vsync interrupts, so only gate it once no CRTC needs vsync anymore.
++ */
++void meson_venc_vsync_gate(struct meson_drm *priv, unsigned long crtc_mask,
++			   bool enable)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->vsync_lock, flags);
++	if (enable)
++		priv->vsync_users |= crtc_mask;
++	else
++		priv->vsync_users &= ~crtc_mask;
++
++	regmap_update_bits(priv->hhi, HHI_GCLK_MPEG2, BIT(25),
++			   priv->vsync_users ? BIT(25) : 0);
++	spin_unlock_irqrestore(&priv->vsync_lock, flags);
++}
++
+ void meson_venc_init(struct meson_drm *priv)
+ {
+ 	/* Disable CVBS VDAC */
+diff --git a/drivers/gpu/drm/meson/meson_venc.h b/drivers/gpu/drm/meson/meson_venc.h
+index 7f9040683..f32f1d136 100644
+--- a/drivers/gpu/drm/meson/meson_venc.h
++++ b/drivers/gpu/drm/meson/meson_venc.h
+@@ -50,6 +50,17 @@ struct meson_cvbs_enci_mode {
+ 
+ /* LCD Encoder gamma setup */
+ void meson_encl_load_gamma(struct meson_drm *priv);
++struct drm_color_lut;
++struct drm_crtc;
++struct drm_crtc_state;
++struct drm_atomic_state;
++void meson_encl_load_gamma_lut(struct meson_drm *priv,
++			       const struct drm_color_lut *lut,
++			       unsigned int size);
++void meson_encl_load_crtc_gamma(struct meson_drm *priv,
++				const struct drm_crtc_state *crtc_state);
++void meson_encl_crtc_gamma_flush(struct meson_drm *priv, struct drm_crtc *crtc,
++				 struct drm_atomic_state *state);
+ 
+ /* HDMI Clock parameters */
+ enum drm_mode_status
+@@ -73,6 +84,8 @@ unsigned int meson_venci_get_field(struct meson_drm *priv);
+ 
+ void meson_venc_enable_vsync(struct meson_drm *priv);
+ void meson_venc_disable_vsync(struct meson_drm *priv);
++void meson_venc_vsync_gate(struct meson_drm *priv, unsigned long crtc_mask,
++			   bool enable);
+ 
+ void meson_venc_init(struct meson_drm *priv);
+ 
+diff --git a/drivers/gpu/drm/meson/meson_viu.h b/drivers/gpu/drm/meson/meson_viu.h
+index e1aa21b16..ad3028406 100644
+--- a/drivers/gpu/drm/meson/meson_viu.h
++++ b/drivers/gpu/drm/meson/meson_viu.h
+@@ -10,9 +10,13 @@
+ #define __MESON_VIU_H
+ 
+ #include <linux/bitfield.h>
++#include <drm/drm_blend.h>
+ 
+ /* OSDx_BLKx_CFG */
+ #define OSD_MALI_SRC_EN		BIT(30)
++/* G12A+: read the buffer backwards (BSP osd_reverse_x/y_enable) */
++#define OSD_REVERSE_Y		BIT(29)
++#define OSD_REVERSE_X		BIT(28)
+ 
+ #define OSD_CANVAS_SEL		16
+ 
+@@ -112,6 +116,20 @@ void meson_viu_set_gamma_lut(struct meson_drm *priv,
+  * than partially written. */
+ void meson_viu_apply_ctm(struct meson_drm *priv);
+ int meson_viu_apply_gamma(struct meson_drm *priv);
++/* DRM plane rotation -> OSD read direction (180 == reflect X + reflect Y) */
++static inline u32 meson_osd_reverse_bits(unsigned int rotation)
++{
++	bool rev_x = !!(rotation & DRM_MODE_REFLECT_X);
++	bool rev_y = !!(rotation & DRM_MODE_REFLECT_Y);
++
++	if (rotation & DRM_MODE_ROTATE_180) {
++		rev_x = !rev_x;
++		rev_y = !rev_y;
++	}
++
++	return (rev_x ? OSD_REVERSE_X : 0) | (rev_y ? OSD_REVERSE_Y : 0);
++}
++
+ void meson_viu_osd1_reset(struct meson_drm *priv);
+ void meson_viu_g12a_enable_osd1_afbc(struct meson_drm *priv);
+ void meson_viu_g12a_disable_osd1_afbc(struct meson_drm *priv);
+diff --git a/drivers/gpu/drm/meson/meson_viu2.c b/drivers/gpu/drm/meson/meson_viu2.c
+new file mode 100644
+index 000000000..c526d7aaa
+--- /dev/null
++++ b/drivers/gpu/drm/meson/meson_viu2.c
+@@ -0,0 +1,821 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Amlogic G12A/G12B/SM1 VIU2 secondary display pipeline
++ *
++ * The G12 family VPU has two independent OSD scanout paths:
++ *  - VIU1: OSD1/OSD2/VD1/VD2 + OSD blender + VPP (scalers, postblend),
++ *          already handled by meson_crtc.c / meson_plane.c / meson_overlay.c
++ *  - VIU2: a single OSD layer (no scaler, no blender) with its own RGB->YUV
++ *          matrix and vsync interrupt.
++ *
++ * Each VIU output is routed to one VENC (ENCL, ENCI or ENCP) through
++ * VPU_VIU_VENC_MUX_CTRL, so VIU2 + ENCL (MIPI-DSI panel) can run with its own
++ * timings at the same time as VIU1 + ENCP (HDMI).
++ *
++ * Hardware programming sequence ported from the Amlogic vendor kernels:
++ *  - linux-odroidgoU-4.9.y  drivers/amlogic/media/osd/osd_hw.c
++ *        (osd_init_viu2, set_viu2_rgb2yuv, osd_setting_viu2,
++ *         osd_vpu_power_on_viu2)
++ *  - linux-odroidgoU-4.9.y  drivers/amlogic/media/vout/vout_serve/vout_func.c
++ *        (vout_func_update_viu)
++ *  - linux-amlogic-5.4.210  drivers/amlogic/drm (crtc_index 1 == VIU2)
++ */
++
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/regmap.h>
++#include <linux/soc/amlogic/meson-canvas.h>
++
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_color_mgmt.h>
++#include <drm/drm_blend.h>
++#include <drm/drm_device.h>
++#include <drm/drm_fb_dma_helper.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_framebuffer.h>
++#include <drm/drm_gem_atomic_helper.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_print.h>
++#include <drm/drm_vblank.h>
++
++#include "meson_drv.h"
++#include "meson_registers.h"
++#include "meson_venc.h"
++#include "meson_viu.h"
++#include "meson_viu2.h"
++
++/*
++ * Lines the OSD FIFO waits after vsync. The BSP uses 4, because RDMA writes
++ * its registers at vsync. Here the interrupt handler writes them and can run
++ * later than that, which shifts the picture sideways. Use the VIU1 value.
++ */
++#define VIU2_HOLD_FIFO_LINES	31
++/* BSP g12b osd_fifo_len */
++#define VIU2_FIFO_DEPTH		64
++/* BSP: osd_reg_write(VPP2_OFIFO_SIZE, 0x7ff00800) */
++#define VIU2_VPP_OFIFO_DEFAULT	0x7ff00800
++
++/*
++ * VIU2 rotator, from BSP osd_update_disp_osd_rotate() (G12B only).
++ * The BSP only ever drives it with RGBA (32bpp) sources.
++ */
++#define VIU2_ROT_SRC_FMT_RGBA	8	/* enum viu2_rotate_format RGBA */
++#define VIU2_ROT_RGBA_BLK_VSIZE	15
++#define VIU2_ROT_RGBA_RD_HSIZE	16
++#define VIU2_RMIF_X_REVERSE	BIT(4)
++#define VIU2_RMIF_Y_REVERSE	BIT(5)
++#define VIU2_VPP_MISC_ROT_EN	BIT(16)
++
++/* Same coefficient encoding as meson_viu.c */
++#define COEFF_NORM(a) ((int)((((a) * 2048.0) + 1) / 2))
++
++static const int viu2_rgb709_to_yuv709l[24] = {
++	0, 0, 0, /* pre offset */
++	COEFF_NORM(0.181873),	COEFF_NORM(0.611831),	COEFF_NORM(0.061765),
++	COEFF_NORM(-0.100251),	COEFF_NORM(-0.337249),	COEFF_NORM(0.437500),
++	COEFF_NORM(0.437500),	COEFF_NORM(-0.397384),	COEFF_NORM(-0.040116),
++	0, 0, 0, /* 10'/11'/12' */
++	0, 0, 0, /* 20'/21'/22' */
++	64, 512, 512, /* offset */
++	0, 0, 0 /* mode, right_shift, clip_en */
++};
++
++struct meson_viu2_crtc {
++	struct drm_crtc base;
++	struct drm_pending_vblank_event *event;
++	struct meson_drm *priv;
++	bool vsync_disabled;
++};
++#define to_meson_viu2_crtc(x) container_of(x, struct meson_viu2_crtc, base)
++
++struct meson_viu2_plane {
++	struct drm_plane base;
++	struct meson_drm *priv;
++};
++#define to_meson_viu2_plane(x) container_of(x, struct meson_viu2_plane, base)
++
++/*
++ * BSP set_viu2_rgb2yuv(): the VIU2 OSD output can be converted to YUV709
++ * limited range (needed for HDMI/CVBS), or left in RGB (MIPI-DSI/LCD).
++ */
++void meson_viu2_set_matrix(struct meson_drm *priv, bool rgb2yuv)
++{
++	const int *m = viu2_rgb709_to_yuv709l;
++
++	if (rgb2yuv) {
++		writel(((m[0] & 0xfff) << 16) | (m[1] & 0xfff),
++		       priv->io_base + _REG(G12A_VIU2_OSD1_MATRIX_PRE_OFFSET0_1));
++		writel(m[2] & 0xfff,
++		       priv->io_base + _REG(G12A_VIU2_OSD1_MATRIX_PRE_OFFSET2));
++		writel(((m[3] & 0x1fff) << 16) | (m[4] & 0x1fff),
++		       priv->io_base + _REG(G12A_VIU2_OSD1_MATRIX_COEF00_01));
++		writel(((m[5] & 0x1fff) << 16) | (m[6] & 0x1fff),
++		       priv->io_base + _REG(G12A_VIU2_OSD1_MATRIX_COEF02_10));
++		writel(((m[7] & 0x1fff) << 16) | (m[8] & 0x1fff),
++		       priv->io_base + _REG(G12A_VIU2_OSD1_MATRIX_COEF11_12));
++		writel(((m[9] & 0x1fff) << 16) | (m[10] & 0x1fff),
++		       priv->io_base + _REG(G12A_VIU2_OSD1_MATRIX_COEF20_21));
++		writel(m[11] & 0x1fff,
++		       priv->io_base + _REG(G12A_VIU2_OSD1_MATRIX_COEF22));
++		writel(((m[18] & 0xfff) << 16) | (m[19] & 0xfff),
++		       priv->io_base + _REG(G12A_VIU2_OSD1_MATRIX_OFFSET0_1));
++		writel(m[20] & 0xfff,
++		       priv->io_base + _REG(G12A_VIU2_OSD1_MATRIX_OFFSET2));
++	}
++
++	writel_bits_relaxed(BIT(0), rgb2yuv ? BIT(0) : 0,
++			    priv->io_base + _REG(G12A_VIU2_OSD1_MATRIX_EN_CTRL));
++
++	priv->viu2.rgb2yuv = rgb2yuv;
++}
++
++/* Keep VIU1's OSD and video inputs in YUV709 until after blending. */
++static void meson_viu1_set_rgb_output(struct meson_drm *priv, bool enable)
++{
++	if (enable) {
++		/* Limited-range BT.709 YCbCr -> full-range RGB, 1.0 = 1024.
++		 * Same coefficients as the BSP VDIN/GE2D conversion. VPP uses
++		 * 10-bit components, hence pre-offsets -64/-512/-512.
++		 */
++		writel_relaxed(0x04a80000,
++			priv->io_base + _REG(VPP_POST2_MATRIX_COEF00_01));
++		writel_relaxed(0x072c04a8,
++			priv->io_base + _REG(VPP_POST2_MATRIX_COEF02_10));
++		writel_relaxed(0x1f261ddd,
++			priv->io_base + _REG(VPP_POST2_MATRIX_COEF11_12));
++		writel_relaxed(0x04a80876,
++			priv->io_base + _REG(VPP_POST2_MATRIX_COEF20_21));
++		writel_relaxed(0, priv->io_base + _REG(VPP_POST2_MATRIX_COEF22));
++		writel_relaxed(0, priv->io_base + _REG(VPP_POST2_MATRIX_COEF13_14));
++		writel_relaxed(0, priv->io_base + _REG(VPP_POST2_MATRIX_COEF23_24));
++		writel_relaxed(0, priv->io_base + _REG(VPP_POST2_MATRIX_COEF15_25));
++		writel_relaxed(0, priv->io_base + _REG(VPP_POST2_MATRIX_CLIP));
++		writel_relaxed(0, priv->io_base + _REG(VPP_POST2_MATRIX_OFFSET0_1));
++		writel_relaxed(0, priv->io_base + _REG(VPP_POST2_MATRIX_OFFSET2));
++		writel_relaxed(0x0fc00e00,
++			priv->io_base + _REG(VPP_POST2_MATRIX_PRE_OFFSET0_1));
++		writel_relaxed(0x0e00,
++			priv->io_base + _REG(VPP_POST2_MATRIX_PRE_OFFSET2));
++	}
++	writel_bits_relaxed(BIT(0), enable ? BIT(0) : 0,
++			priv->io_base + _REG(VPP_POST2_MATRIX_EN_CTRL));
++}
++
++/**
++ * meson_vpu_set_output_csc() - select RGB or YUV output for one VIU
++ * @priv: driver private data
++ * @viu: 0 for VIU1, 1 for VIU2
++ * @rgb2yuv: true for HDMI/CVBS (YUV709 limited), false for DSI (RGB)
++ */
++void meson_vpu_set_output_csc(struct meson_drm *priv, unsigned int viu,
++			      bool rgb2yuv)
++{
++	if (viu) {
++		meson_viu2_set_matrix(priv, rgb2yuv);
++	} else {
++		/* Both OSD matrices were loaded by meson_viu_init(). Bypassing
++		 * only OSD1 mixed RGB with OSD2/video YUV on the panel.
++		 */
++		writel_bits_relaxed(BIT(0), BIT(0),
++			priv->io_base + _REG(VPP_WRAP_OSD1_MATRIX_EN_CTRL));
++		writel_bits_relaxed(BIT(0), BIT(0),
++			priv->io_base + _REG(VPP_WRAP_OSD2_MATRIX_EN_CTRL));
++		meson_viu1_set_rgb_output(priv, !rgb2yuv);
++	}
++}
++
++/*
++ * cts_vpu_clkc is the VIU2 clock. Mainline never turns it on (the clock driver
++ * only names HHI_VPU_CLKC_CNTL) and the bootloader leaves it off; without it
++ * every VIU2/VPP2 register access stalls the bus and freezes the SoC (found
++ * on the RGB10 Max 3 Pro). The Amlogic U-Boot/BSP (vout_viu_mux_default)
++ * sets it to 200 MHz before routing VIU2: fclk_div5 (mux 2, bits 11:9) / 2
++ * (divider bits 6:0 = 1), enable bit 8.
++ */
++#define VIU2_HHI_VPU_CLKC_CNTL		(0x6d << 2)
++#define   VPU_CLKC_EN			BIT(8)
++#define   VPU_CLKC_200MHZ		((2 << 9) | 1)
++
++static void meson_viu2_clk_enable(struct meson_drm *priv)
++{
++	unsigned int val;
++
++	if (regmap_read(priv->hhi, VIU2_HHI_VPU_CLKC_CNTL, &val) ||
++	    (val & VPU_CLKC_EN))
++		return;
++
++	/* Select and divide first, then enable */
++	regmap_write(priv->hhi, VIU2_HHI_VPU_CLKC_CNTL, VPU_CLKC_200MHZ);
++	udelay(5);
++	regmap_write(priv->hhi, VIU2_HHI_VPU_CLKC_CNTL,
++		     VPU_CLKC_200MHZ | VPU_CLKC_EN);
++	udelay(10);
++}
++
++/* BSP osd_init_viu2() + osd_vpu_power_on_viu2() */
++static void meson_viu2_hw_setup(struct meson_drm *priv)
++{
++	unsigned long flags;
++	u32 reg;
++
++	/* The VIU2 clock before any VIU2 register access */
++	meson_viu2_clk_enable(priv);
++
++	/* Ungate the VIU2 clocks */
++	writel_bits_relaxed(VPU_CLK_GATE_VIU2, VPU_CLK_GATE_VIU2,
++			    priv->io_base + _REG(VPU_CLK_GATE));
++
++	/* Disable the OSD until a plane is committed */
++	writel_bits_relaxed(OSD_BLK0_ENABLE | OSD_ENABLE, 0,
++			    priv->io_base + _REG(G12A_VIU2_OSD1_CTRL_STAT));
++
++	/* VPP2 output FIFO default */
++	writel_relaxed(VIU2_VPP_OFIFO_DEFAULT,
++		       priv->io_base + _REG(G12A_VIU2_VPP_OFIFO_SIZE));
++
++	/* OSD fifo control, urgent DDR requests */
++	reg = VIU_OSD_DDR_PRIORITY_URGENT |
++	      VIU_OSD_HOLD_FIFO_LINES(VIU2_HOLD_FIFO_LINES) |
++	      (u32)VIU_OSD_BURST_LENGTH_128 |
++	      VIU_OSD_WORDS_PER_BURST(4) |
++	      VIU_OSD_FIFO_LIMITS(2) |
++	      VIU_OSD_FIFO_DEPTH_VAL(VIU2_FIFO_DEPTH);
++	writel_relaxed(reg, priv->io_base + _REG(G12A_VIU2_OSD1_FIFO_CTRL_STAT));
++
++	/* Alpha replace value used for XRGB formats */
++	writel_bits_relaxed(0xff << OSD_REPLACE_SHIFT, 0xff << OSD_REPLACE_SHIFT,
++			    priv->io_base + _REG(G12A_VIU2_OSD1_CTRL_STAT2));
++
++	/* No dim layer, no rotation */
++	writel_relaxed(0, priv->io_base + _REG(G12A_VIU2_OSD1_DIMM_CTRL));
++	writel_bits_relaxed(VIU2_VPP_MISC_ROT_EN, 0,
++			    priv->io_base + _REG(G12A_VIU2_VPP_MISC));
++	spin_lock_irqsave(&priv->venc_mux_lock, flags);
++	writel_bits_relaxed(BIT(20), 0,
++			    priv->io_base + _REG(VPU_VIU_VENC_MUX_CTRL));
++	spin_unlock_irqrestore(&priv->venc_mux_lock, flags);
++
++	/* RGB output by default (MIPI-DSI) */
++	meson_viu2_set_matrix(priv, false);
++}
++
++void meson_viu2_init(struct meson_drm *priv)
++{
++	meson_viu2_hw_setup(priv);
++
++	priv->viu2.osd1_enabled = false;
++	priv->viu2.osd1_commit = false;
++}
++
++/* Plane */
++
++static int meson_viu2_plane_atomic_check(struct drm_plane *plane,
++					 struct drm_atomic_state *state)
++{
++	struct drm_plane_state *new_plane_state =
++		drm_atomic_get_new_plane_state(state, plane);
++	struct drm_crtc_state *crtc_state;
++	int ret;
++
++	if (!new_plane_state->crtc)
++		return 0;
++
++	crtc_state = drm_atomic_get_crtc_state(state, new_plane_state->crtc);
++	if (IS_ERR(crtc_state))
++		return PTR_ERR(crtc_state);
++
++	/*
++	 * VIU2 has neither a scaler nor a blender: the framebuffer must be
++	 * scanned out 1:1 and cover the whole CRTC. With 90/270 degrees
++	 * rotation the helper compares the rotated source with the CRTC,
++	 * so a 854x480 framebuffer fits a 480x854 panel.
++	 */
++	ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
++						  DRM_PLANE_NO_SCALING,
++						  DRM_PLANE_NO_SCALING,
++						  false, true);
++	if (ret)
++		return ret;
++
++	/* The rotator path is only known to work with 32bpp sources */
++	if (drm_rotation_90_or_270(new_plane_state->rotation) &&
++	    new_plane_state->fb && new_plane_state->fb->format->cpp[0] != 4)
++		return -EINVAL;
++
++	return 0;
++}
++
++/*
++ * EXPERIMENTAL: 90/270 degrees rotation through the VIU2 rotator.
++ * Port of the BSP osd_update_disp_osd_rotate() RGBA path. In the BSP this is
++ * only reachable from a sysfs knob, so the exact rotation direction and the
++ * reflect mapping need to be confirmed on hardware: ROTATE_90 is the BSP
++ * default (no RMIF reverse), ROTATE_270 adds X+Y reverse (i.e. +180).
++ */
++static void meson_viu2_setup_rotator(struct meson_drm *priv,
++				     struct drm_plane_state *state)
++{
++	unsigned int rotation = state->rotation;
++	u32 x_start = state->src.x1 >> 16;
++	u32 x_end = (state->src.x2 >> 16) - 1;
++	u32 y_start = state->src.y1 >> 16;
++	u32 y_end = (state->src.y2 >> 16) - 1;
++	u32 src_height = y_end - y_start + 1;
++	u32 rot_hsize;
++	bool rev_x, rev_y;
++
++	rev_x = !!(rotation & DRM_MODE_ROTATE_270);
++	rev_y = !!(rotation & DRM_MODE_ROTATE_270);
++	if (rotation & DRM_MODE_REFLECT_X)
++		rev_x = !rev_x;
++	if (rotation & DRM_MODE_REFLECT_Y)
++		rev_y = !rev_y;
++
++	/* RMIF: canvas, (2 << 8) | (1 << 7) as in the BSP, reverse, format */
++	priv->viu2.rmif_ctrl1 = (priv->canvas_id_viu2_osd1 << 16) |
++				(2 << 8) | BIT(7) |
++				(rev_y ? VIU2_RMIF_Y_REVERSE : 0) |
++				(rev_x ? VIU2_RMIF_X_REVERSE : 0) |
++				VIU2_ROT_SRC_FMT_RGBA;
++	priv->viu2.rmif_scope_x = (x_end << 16) | x_start;
++	priv->viu2.rmif_scope_y = (y_end << 16) | y_start;
++
++	rot_hsize = DIV_ROUND_UP(src_height, VIU2_ROT_RGBA_BLK_VSIZE);
++	priv->viu2.rot_blk_size = VIU2_ROT_RGBA_RD_HSIZE |
++				  (VIU2_ROT_RGBA_BLK_VSIZE << 8);
++	priv->viu2.rot_lbuf_size = (rot_hsize * VIU2_ROT_RGBA_RD_HSIZE) |
++				   (rot_hsize << 16);
++	/* buf_en=0, line5=0, 444 mode=1 for RGBA, magic values from BSP */
++	priv->viu2.rot_fmt_ctrl = BIT(2) | (180 << 8) | (0xe4U << 24);
++	/* BSP: out_y_crop_end = vinfo->height, start = 0 */
++	priv->viu2.rot_out_vcrop = state->crtc->mode.vdisplay;
++	/* BSP: VPP2_OFIFO_SIZE[31:20] = src_height - 1 */
++	priv->viu2.vpp_ofifo_size = (VIU2_VPP_OFIFO_DEFAULT & ~GENMASK(31, 20)) |
++				    (((src_height - 1) & 0xfff) << 20);
++
++	priv->viu2.rot_enabled = true;
++}
++
++static void meson_viu2_plane_atomic_update(struct drm_plane *plane,
++					   struct drm_atomic_state *state)
++{
++	struct meson_viu2_plane *meson_plane = to_meson_viu2_plane(plane);
++	struct drm_plane_state *new_state =
++		drm_atomic_get_new_plane_state(state, plane);
++	struct drm_rect dest = drm_plane_state_dest(new_state);
++	struct meson_drm *priv = meson_plane->priv;
++	struct drm_framebuffer *fb = new_state->fb;
++	struct drm_gem_dma_object *gem;
++	unsigned long flags;
++	u32 blk0;
++
++	spin_lock_irqsave(&priv->drm->event_lock, flags);
++
++	/* Enable OSD and BLK0, max global alpha (BSP: OSD_GLOBAL_ALPHA_DEF) */
++	priv->viu2.osd1_ctrl_stat = OSD_ENABLE |
++				    (0x100 << OSD_GLOBAL_ALPHA_SHIFT) |
++				    OSD_BLK0_ENABLE |
++				    VIU_OSD1_CFG_SYN_EN;
++
++	priv->viu2.osd1_ctrl_stat2 =
++		readl(priv->io_base + _REG(G12A_VIU2_OSD1_CTRL_STAT2));
++
++	blk0 = priv->canvas_id_viu2_osd1 << OSD_CANVAS_SEL;
++	blk0 |= OSD_ENDIANNESS_LE;
++
++	switch (fb->format->format) {
++	case DRM_FORMAT_XRGB8888:
++	case DRM_FORMAT_ARGB8888:
++		blk0 |= OSD_BLK_MODE_32 | OSD_COLOR_MATRIX_32_ARGB;
++		break;
++	case DRM_FORMAT_XBGR8888:
++	case DRM_FORMAT_ABGR8888:
++		blk0 |= OSD_BLK_MODE_32 | OSD_COLOR_MATRIX_32_ABGR;
++		break;
++	case DRM_FORMAT_RGB888:
++		blk0 |= OSD_BLK_MODE_24 | OSD_COLOR_MATRIX_24_RGB;
++		break;
++	case DRM_FORMAT_RGB565:
++		blk0 |= OSD_BLK_MODE_16 | OSD_COLOR_MATRIX_16_RGB565;
++		break;
++	}
++	priv->viu2.osd1_blk0_cfg[0] = blk0;
++
++	switch (fb->format->format) {
++	case DRM_FORMAT_XRGB8888:
++	case DRM_FORMAT_XBGR8888:
++		/* For XRGB, replace the pixel's alpha by 0xFF */
++		priv->viu2.osd1_ctrl_stat2 |= OSD_REPLACE_EN;
++		break;
++	default:
++		priv->viu2.osd1_ctrl_stat2 &= ~OSD_REPLACE_EN;
++		break;
++	}
++
++	if (drm_rotation_90_or_270(new_state->rotation)) {
++		meson_viu2_setup_rotator(priv, new_state);
++
++		/*
++		 * The OSD now reads the rotator output, which has the CRTC
++		 * (i.e. rotated) geometry.
++		 */
++		priv->viu2.osd1_blk0_cfg[1] = (drm_rect_width(&dest) - 1) << 16;
++		priv->viu2.osd1_blk0_cfg[2] = (drm_rect_height(&dest) - 1) << 16;
++	} else {
++		priv->viu2.rot_enabled = false;
++
++		/* 180 degrees / mirroring, BSP 5.4 osd_reverse_x/y_enable */
++		priv->viu2.osd1_blk0_cfg[0] |=
++			meson_osd_reverse_bits(new_state->rotation);
++
++		/* (end << 16) | start, end inclusive */
++		priv->viu2.osd1_blk0_cfg[1] =
++			(((new_state->src.x2 >> 16) - 1) << 16) |
++			(new_state->src.x1 >> 16);
++		priv->viu2.osd1_blk0_cfg[2] =
++			(((new_state->src.y2 >> 16) - 1) << 16) |
++			(new_state->src.y1 >> 16);
++	}
++	priv->viu2.osd1_blk0_cfg[3] = ((dest.x2 - 1) << 16) | dest.x1;
++	priv->viu2.osd1_blk0_cfg[4] = ((dest.y2 - 1) << 16) | dest.y1;
++
++	gem = drm_fb_dma_get_gem_obj(fb, 0);
++	priv->viu2.osd1_addr = gem->dma_addr + fb->offsets[0];
++	priv->viu2.osd1_stride = fb->pitches[0];
++	priv->viu2.osd1_height = fb->height;
++
++	priv->viu2.osd1_enabled = true;
++
++	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
++}
++
++static void meson_viu2_plane_atomic_disable(struct drm_plane *plane,
++					    struct drm_atomic_state *state)
++{
++	struct meson_viu2_plane *meson_plane = to_meson_viu2_plane(plane);
++	struct meson_drm *priv = meson_plane->priv;
++
++	writel_bits_relaxed(OSD_BLK0_ENABLE | OSD_ENABLE, 0,
++			    priv->io_base + _REG(G12A_VIU2_OSD1_CTRL_STAT));
++
++	priv->viu2.osd1_enabled = false;
++}
++
++static const struct drm_plane_helper_funcs meson_viu2_plane_helper_funcs = {
++	.atomic_check	= meson_viu2_plane_atomic_check,
++	.atomic_update	= meson_viu2_plane_atomic_update,
++	.atomic_disable	= meson_viu2_plane_atomic_disable,
++};
++
++static const struct drm_plane_funcs meson_viu2_plane_funcs = {
++	.update_plane		= drm_atomic_helper_update_plane,
++	.disable_plane		= drm_atomic_helper_disable_plane,
++	.destroy		= drm_plane_cleanup,
++	.reset			= drm_atomic_helper_plane_reset,
++	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
++	.atomic_destroy_state	= drm_atomic_helper_plane_destroy_state,
++};
++
++static const u32 meson_viu2_formats[] = {
++	DRM_FORMAT_ARGB8888,
++	DRM_FORMAT_ABGR8888,
++	DRM_FORMAT_XRGB8888,
++	DRM_FORMAT_XBGR8888,
++	DRM_FORMAT_RGB888,
++	DRM_FORMAT_RGB565,
++};
++
++static const u64 meson_viu2_modifiers[] = {
++	DRM_FORMAT_MOD_LINEAR,
++	DRM_FORMAT_MOD_INVALID,
++};
++
++/* CRTC */
++
++static int meson_viu2_crtc_enable_vblank(struct drm_crtc *crtc)
++{
++	struct meson_viu2_crtc *meson_crtc = to_meson_viu2_crtc(crtc);
++
++	meson_crtc->vsync_disabled = false;
++	meson_venc_vsync_gate(meson_crtc->priv, BIT(1), true);
++
++	return 0;
++}
++
++static void meson_viu2_crtc_disable_vblank(struct drm_crtc *crtc)
++{
++	struct meson_viu2_crtc *meson_crtc = to_meson_viu2_crtc(crtc);
++
++	meson_crtc->vsync_disabled = true;
++	meson_venc_vsync_gate(meson_crtc->priv, BIT(1), false);
++}
++
++static const struct drm_crtc_funcs meson_viu2_crtc_funcs = {
++	.atomic_destroy_state	= drm_atomic_helper_crtc_destroy_state,
++	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
++	.destroy		= drm_crtc_cleanup,
++	.page_flip		= drm_atomic_helper_page_flip,
++	.reset			= drm_atomic_helper_crtc_reset,
++	.set_config		= drm_atomic_helper_set_config,
++	.enable_vblank		= meson_viu2_crtc_enable_vblank,
++	.disable_vblank		= meson_viu2_crtc_disable_vblank,
++};
++
++static enum drm_mode_status
++meson_viu2_crtc_mode_valid(struct drm_crtc *crtc,
++			   const struct drm_display_mode *mode)
++{
++	/*
++	 * VIU2 has no interlace field handling nor pixel repetition:
++	 * filter those modes out so they never get listed for HDMI.
++	 */
++	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
++		return MODE_NO_INTERLACE;
++
++	if (mode->flags & DRM_MODE_FLAG_DBLCLK)
++		return MODE_NO_DBLESCAN;
++
++	if (mode->hdisplay > 4096 || mode->vdisplay > 4096)
++		return MODE_BAD_HVALUE;
++
++	return MODE_OK;
++}
++
++static int meson_viu2_crtc_atomic_check(struct drm_crtc *crtc,
++					struct drm_atomic_state *state)
++{
++	struct drm_crtc_state *crtc_state =
++		drm_atomic_get_new_crtc_state(state, crtc);
++
++	if (!crtc_state->enable)
++		return 0;
++
++	/* No interlace support on the VIU2 path */
++	if (crtc_state->mode.flags & DRM_MODE_FLAG_INTERLACE)
++		return -EINVAL;
++
++	/* A CRTC without a primary plane would scan out garbage */
++	if (crtc_state->active &&
++	    !(crtc_state->plane_mask & drm_plane_mask(crtc->primary)))
++		return -EINVAL;
++
++	return 0;
++}
++
++static void meson_viu2_crtc_atomic_enable(struct drm_crtc *crtc,
++					  struct drm_atomic_state *state)
++{
++	struct meson_viu2_crtc *meson_crtc = to_meson_viu2_crtc(crtc);
++	struct drm_crtc_state *crtc_state = crtc->state;
++	struct meson_drm *priv = meson_crtc->priv;
++
++	DRM_DEBUG_DRIVER("\n");
++
++	/* Re-apply power/fifo defaults, they may be lost on suspend */
++	meson_viu2_hw_setup(priv);
++
++	/* BSP osd_fb.c: VPP2_POSTBLEND_H_SIZE = vinfo->width */
++	priv->viu2.vpp_postblend_h_size = crtc_state->mode.hdisplay;
++	writel_relaxed(priv->viu2.vpp_postblend_h_size,
++		       priv->io_base + _REG(VPP2_POSTBLEND_H_SIZE));
++
++	drm_crtc_vblank_on(crtc);
++}
++
++static void meson_viu2_crtc_atomic_disable(struct drm_crtc *crtc,
++					   struct drm_atomic_state *state)
++{
++	struct meson_viu2_crtc *meson_crtc = to_meson_viu2_crtc(crtc);
++	struct meson_drm *priv = meson_crtc->priv;
++
++	DRM_DEBUG_DRIVER("\n");
++
++	drm_crtc_vblank_off(crtc);
++
++	priv->viu2.osd1_enabled = false;
++	priv->viu2.osd1_commit = false;
++
++	writel_bits_relaxed(OSD_BLK0_ENABLE | OSD_ENABLE, 0,
++			    priv->io_base + _REG(G12A_VIU2_OSD1_CTRL_STAT));
++
++	if (crtc->state->event && !crtc->state->active) {
++		spin_lock_irq(&crtc->dev->event_lock);
++		drm_crtc_send_vblank_event(crtc, crtc->state->event);
++		spin_unlock_irq(&crtc->dev->event_lock);
++
++		crtc->state->event = NULL;
++	}
++}
++
++static void meson_viu2_crtc_atomic_flush(struct drm_crtc *crtc,
++					 struct drm_atomic_state *state)
++{
++	struct meson_viu2_crtc *meson_crtc = to_meson_viu2_crtc(crtc);
++	unsigned long flags;
++
++	meson_encl_crtc_gamma_flush(meson_crtc->priv, crtc, state);
++
++	if (crtc->state->event)
++		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
++
++	/* Publish the completed plane state and its event together. An IRQ
++	 * between atomic_begin and the plane update must not complete the flip
++	 * while hardware is still scanning out the previous framebuffer.
++	 */
++	spin_lock_irqsave(&crtc->dev->event_lock, flags);
++	meson_crtc->priv->viu2.osd1_commit = true;
++	if (crtc->state->event) {
++		meson_crtc->event = crtc->state->event;
++		crtc->state->event = NULL;
++	}
++	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++}
++
++static const struct drm_crtc_helper_funcs meson_viu2_crtc_helper_funcs = {
++	.mode_valid	= meson_viu2_crtc_mode_valid,
++	.atomic_check	= meson_viu2_crtc_atomic_check,
++	.atomic_flush	= meson_viu2_crtc_atomic_flush,
++	.atomic_enable	= meson_viu2_crtc_atomic_enable,
++	.atomic_disable	= meson_viu2_crtc_atomic_disable,
++};
++
++/* BSP osd_setting_viu2(), done at VIU2 vsync */
++static void meson_viu2_commit_osd(struct meson_drm *priv)
++{
++	meson_canvas_config(priv->canvas, priv->canvas_id_viu2_osd1,
++			    priv->viu2.osd1_addr,
++			    priv->viu2.osd1_stride,
++			    priv->viu2.osd1_height,
++			    MESON_CANVAS_WRAP_NONE,
++			    MESON_CANVAS_BLKMODE_LINEAR, 0);
++
++	if (priv->viu2.rot_enabled) {
++		writel_relaxed(priv->viu2.rmif_ctrl1,
++			       priv->io_base + _REG(G12A_VIU2_RMIF_CTRL1));
++		writel_relaxed(priv->viu2.rmif_scope_x,
++			       priv->io_base + _REG(G12A_VIU2_RMIF_SCOPE_X));
++		writel_relaxed(priv->viu2.rmif_scope_y,
++			       priv->io_base + _REG(G12A_VIU2_RMIF_SCOPE_Y));
++		writel_relaxed(priv->viu2.rot_blk_size,
++			       priv->io_base + _REG(G12A_VIU2_ROT_BLK_SIZE));
++		writel_relaxed(priv->viu2.rot_lbuf_size,
++			       priv->io_base + _REG(G12A_VIU2_ROT_LBUF_SIZE));
++		writel_relaxed(priv->viu2.rot_fmt_ctrl,
++			       priv->io_base + _REG(G12A_VIU2_ROT_FMT_CTRL));
++		writel_relaxed(priv->viu2.rot_out_vcrop,
++			       priv->io_base + _REG(G12A_VIU2_ROT_OUT_VCROP));
++		writel_relaxed(priv->viu2.vpp_ofifo_size,
++			       priv->io_base + _REG(G12A_VIU2_VPP_OFIFO_SIZE));
++		writel_bits_relaxed(VIU2_VPP_MISC_ROT_EN, VIU2_VPP_MISC_ROT_EN,
++				    priv->io_base + _REG(G12A_VIU2_VPP_MISC));
++	} else {
++		writel_bits_relaxed(VIU2_VPP_MISC_ROT_EN, 0,
++				    priv->io_base + _REG(G12A_VIU2_VPP_MISC));
++		writel_relaxed(VIU2_VPP_OFIFO_DEFAULT,
++			       priv->io_base + _REG(G12A_VIU2_VPP_OFIFO_SIZE));
++	}
++
++	writel_relaxed(priv->viu2.osd1_ctrl_stat2,
++		       priv->io_base + _REG(G12A_VIU2_OSD1_CTRL_STAT2));
++	writel_relaxed(priv->viu2.osd1_blk0_cfg[0],
++		       priv->io_base + _REG(G12A_VIU2_OSD1_BLK0_CFG_W0));
++	writel_relaxed(priv->viu2.osd1_blk0_cfg[1],
++		       priv->io_base + _REG(G12A_VIU2_OSD1_BLK0_CFG_W1));
++	writel_relaxed(priv->viu2.osd1_blk0_cfg[2],
++		       priv->io_base + _REG(G12A_VIU2_OSD1_BLK0_CFG_W2));
++	writel_relaxed(priv->viu2.osd1_blk0_cfg[3],
++		       priv->io_base + _REG(G12A_VIU2_OSD1_BLK0_CFG_W3));
++	writel_relaxed(priv->viu2.osd1_blk0_cfg[4],
++		       priv->io_base + _REG(G12A_VIU2_OSD1_BLK0_CFG_W4));
++	/* Enable last, once the layer is fully described */
++	writel_relaxed(priv->viu2.osd1_ctrl_stat,
++		       priv->io_base + _REG(G12A_VIU2_OSD1_CTRL_STAT));
++}
++
++static irqreturn_t meson_viu2_irq(int irq, void *arg)
++{
++	struct meson_drm *priv = arg;
++	struct meson_viu2_crtc *meson_crtc;
++	struct drm_pending_vblank_event *event = NULL;
++	unsigned long flags;
++
++	if (!priv->crtc2)
++		return IRQ_NONE;
++
++	meson_crtc = to_meson_viu2_crtc(priv->crtc2);
++
++	spin_lock_irqsave(&priv->drm->event_lock, flags);
++	if (priv->viu2.osd1_enabled && priv->viu2.osd1_commit) {
++		meson_viu2_commit_osd(priv);
++		priv->viu2.osd1_commit = false;
++	}
++	/* Only complete the event belonging to the state applied above. */
++	if (!meson_crtc->vsync_disabled) {
++		event = meson_crtc->event;
++		meson_crtc->event = NULL;
++	}
++	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
++
++	if (meson_crtc->vsync_disabled)
++		return IRQ_HANDLED;
++
++	drm_crtc_handle_vblank(priv->crtc2);
++
++	spin_lock_irqsave(&priv->drm->event_lock, flags);
++	if (event) {
++		drm_crtc_send_vblank_event(priv->crtc2, event);
++		drm_crtc_vblank_put(priv->crtc2);
++	}
++	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
++
++	return IRQ_HANDLED;
++}
++
++int meson_viu2_create(struct meson_drm *priv)
++{
++	struct meson_viu2_plane *meson_plane;
++	struct meson_viu2_crtc *meson_crtc;
++	struct drm_device *drm = priv->drm;
++	unsigned int rotations;
++	int ret;
++
++	if (WARN_ON(drm->mode_config.num_crtc != 1))
++		return -EINVAL;
++
++	meson_plane = devm_kzalloc(drm->dev, sizeof(*meson_plane), GFP_KERNEL);
++	if (!meson_plane)
++		return -ENOMEM;
++
++	meson_plane->priv = priv;
++
++	/* VIU2 primary plane can only feed the VIU2 CRTC (index 1) */
++	ret = drm_universal_plane_init(drm, &meson_plane->base, BIT(1),
++				       &meson_viu2_plane_funcs,
++				       meson_viu2_formats,
++				       ARRAY_SIZE(meson_viu2_formats),
++				       meson_viu2_modifiers,
++				       DRM_PLANE_TYPE_PRIMARY,
++				       "meson_viu2_primary_plane");
++	if (ret)
++		return ret;
++
++	drm_plane_helper_add(&meson_plane->base, &meson_viu2_plane_helper_funcs);
++	priv->viu2_plane = &meson_plane->base;
++
++	/* All planes on the DRM device need zpos, even on separate CRTCs.
++	 * VIU2 has only one layer, so its stacking order is fixed at zero.
++	 */
++	ret = drm_plane_create_zpos_immutable_property(&meson_plane->base, 0);
++	if (ret)
++		return ret;
++
++	rotations = DRM_MODE_ROTATE_0 | DRM_MODE_ROTATE_180 |
++		    DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y;
++	if (priv->viu2_rotator)
++		rotations |= DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270;
++
++	ret = drm_plane_create_rotation_property(&meson_plane->base,
++						 DRM_MODE_ROTATE_0, rotations);
++	if (ret)
++		return ret;
++
++	meson_crtc = devm_kzalloc(drm->dev, sizeof(*meson_crtc), GFP_KERNEL);
++	if (!meson_crtc)
++		return -ENOMEM;
++
++	meson_crtc->priv = priv;
++	meson_crtc->vsync_disabled = true;
++
++	ret = drm_crtc_init_with_planes(drm, &meson_crtc->base,
++					priv->viu2_plane, NULL,
++					&meson_viu2_crtc_funcs,
++					"meson_viu2_crtc");
++	if (ret) {
++		dev_err(drm->dev, "Failed to init VIU2 CRTC\n");
++		return ret;
++	}
++
++	drm_crtc_helper_add(&meson_crtc->base, &meson_viu2_crtc_helper_funcs);
++
++	/* GAMMA_LUT for the panel, through the ENCL gamma tables */
++	if (priv->encoders[MESON_ENC_DSI] && meson_dsi_viu(priv) == 1) {
++		drm_mode_crtc_set_gamma_size(&meson_crtc->base, 256);
++		drm_crtc_enable_color_mgmt(&meson_crtc->base, 0, false, 256);
++	}
++
++	priv->crtc2 = &meson_crtc->base;
++
++	return 0;
++}
++
++int meson_viu2_request_irq(struct meson_drm *priv)
++{
++	return request_irq(priv->viu2_vsync_irq, meson_viu2_irq, 0,
++			   "meson-viu2-vsync", priv);
++}
++
++void meson_viu2_free_irq(struct meson_drm *priv)
++{
++	free_irq(priv->viu2_vsync_irq, priv);
++}
+diff --git a/drivers/gpu/drm/meson/meson_viu2.h b/drivers/gpu/drm/meson/meson_viu2.h
+new file mode 100644
+index 000000000..e36c79898
+--- /dev/null
++++ b/drivers/gpu/drm/meson/meson_viu2.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Amlogic G12A/G12B/SM1 VIU2 secondary display pipeline
++ */
++
++#ifndef __MESON_VIU2_H
++#define __MESON_VIU2_H
++
++#include "meson_drv.h"
++
++void meson_viu2_init(struct meson_drm *priv);
++void meson_viu2_set_matrix(struct meson_drm *priv, bool rgb2yuv);
++void meson_vpu_set_output_csc(struct meson_drm *priv, unsigned int viu,
++			      bool rgb2yuv);
++int meson_viu2_create(struct meson_drm *priv);
++int meson_viu2_request_irq(struct meson_drm *priv);
++void meson_viu2_free_irq(struct meson_drm *priv);
++
++#endif /* __MESON_VIU2_H */
+diff --git a/drivers/gpu/drm/meson/meson_vpp.c b/drivers/gpu/drm/meson/meson_vpp.c
+index 12d06f1a1..5e85d188e 100644
+--- a/drivers/gpu/drm/meson/meson_vpp.c
++++ b/drivers/gpu/drm/meson/meson_vpp.c
+@@ -35,9 +35,85 @@
+ 
+ void meson_vpp_setup_mux(struct meson_drm *priv, unsigned int mux)
+ {
++	/*
++	 * Legacy single pipeline behaviour: route both VIU1 and VIU2 to
++	 * the same encoder. When the VIU2 pipeline is in use, each encoder
++	 * routes itself to its own CRTC with meson_vpp_route_venc() instead,
++	 * so do not clobber the VIU2 field here.
++	 */
++	if (meson_has_viu2(priv))
++		return;
++
+ 	writel(mux, priv->io_base + _REG(VPU_VIU_VENC_MUX_CTRL));
+ }
+ 
++/**
++ * meson_vpp_route_venc() - connect one VIU output to one VENC
++ * @priv: driver private data
++ * @viu: 0 for VIU1 (crtc index 0), 1 for VIU2 (crtc index 1)
++ * @venc: one of MESON_VENC_SEL_ENCL/ENCI/ENCP
++ *
++ * Ported from the Amlogic BSP vout_func_update_viu(): VIU1 uses bits [1:0]
++ * and VIU2 uses bits [3:2] of VPU_VIU_VENC_MUX_CTRL, and the matching
++ * VPU_VENCX_CLK_CTRL bit selects the VIU clock domain feeding that VENC.
++ */
++void meson_vpp_route_venc(struct meson_drm *priv, unsigned int viu,
++			  unsigned int venc)
++{
++	unsigned int shift = viu ? 2 : 0;
++	unsigned int other_shift = viu ? 0 : 2;
++	unsigned long flags;
++	u32 clk_bit, mux;
++
++	if (!meson_has_viu2(priv)) {
++		/* Keep the historical "both VIUs on the same VENC" setup */
++		writel(venc | (venc << 2),
++		       priv->io_base + _REG(VPU_VIU_VENC_MUX_CTRL));
++		return;
++	}
++
++	/* Encoders of both CRTCs may be enabled from parallel commits */
++	spin_lock_irqsave(&priv->venc_mux_lock, flags);
++
++	mux = readl_relaxed(priv->io_base + _REG(VPU_VIU_VENC_MUX_CTRL));
++	mux &= ~(0x3 << shift);
++	mux |= (venc & 0x3) << shift;
++
++	/*
++	 * The bootloader (or the legacy single pipeline setup) usually leaves
++	 * both VIUs pointing at the same VENC. Never let the other VIU claim
++	 * the VENC we just took: park it on its own natural encoder instead
++	 * (VIU1 -> ENCP for HDMI, VIU2 -> ENCL for DSI); its encoder will
++	 * route it properly again when it gets enabled.
++	 */
++	if (((mux >> other_shift) & 0x3) == (venc & 0x3)) {
++		unsigned int park = viu ? MESON_VENC_SEL_ENCP :
++					  MESON_VENC_SEL_ENCL;
++
++		mux &= ~(0x3 << other_shift);
++		mux |= park << other_shift;
++	}
++
++	writel_relaxed(mux, priv->io_base + _REG(VPU_VIU_VENC_MUX_CTRL));
++
++	switch (venc) {
++	case MESON_VENC_SEL_ENCL:
++		clk_bit = VENCX_CLK_ENCL_SEL_VIU2;
++		break;
++	case MESON_VENC_SEL_ENCI:
++		clk_bit = VENCX_CLK_ENCI_SEL_VIU2;
++		break;
++	default:
++		clk_bit = VENCX_CLK_ENCP_SEL_VIU2;
++		break;
++	}
++
++	writel_bits_relaxed(clk_bit, viu ? clk_bit : 0,
++			    priv->io_base + _REG(VPU_VENCX_CLK_CTRL));
++
++	spin_unlock_irqrestore(&priv->venc_mux_lock, flags);
++}
++
+ static unsigned int vpp_filter_coefs_4point_bspline[] = {
+ 	0x15561500, 0x14561600, 0x13561700, 0x12561800,
+ 	0x11551a00, 0x11541b00, 0x10541c00, 0x0f541d00,
+diff --git a/drivers/gpu/drm/meson/meson_vpp.h b/drivers/gpu/drm/meson/meson_vpp.h
+index b790042a1..813896da8 100644
+--- a/drivers/gpu/drm/meson/meson_vpp.h
++++ b/drivers/gpu/drm/meson/meson_vpp.h
+@@ -19,7 +19,14 @@ struct meson_drm;
+ /* Mux VIU/VPP to ENCP */
+ #define MESON_VIU_VPP_MUX_ENCP	0xA
+ 
++/* Single VENC selector values for meson_vpp_route_venc() */
++#define MESON_VENC_SEL_ENCL	0x0
++#define MESON_VENC_SEL_ENCI	0x1
++#define MESON_VENC_SEL_ENCP	0x2
++
+ void meson_vpp_setup_mux(struct meson_drm *priv, unsigned int mux);
++void meson_vpp_route_venc(struct meson_drm *priv, unsigned int viu,
++			  unsigned int venc);
+ 
+ void meson_vpp_setup_interlace_vscaler_osd1(struct meson_drm *priv,
+ 					    struct drm_rect *input);

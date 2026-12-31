@@ -1,0 +1,32 @@
+From 4fadfeb86b2de08220fc329bac7cc85913971eb5 Mon Sep 17 00:00:00 2001
+From: max3pro <max3pro@localhost>
+Date: Fri, 6 Nov 2026 03:39:49 +0000
+Subject: [PATCH 1/5] mali: only build ../arbitration when it is in the tree
+
+make clean and make mrproper visit every obj- directory, also with
+CONFIG_MALI_ARBITRATION off, and fail on the missing folder.
+---
+ drivers/gpu/arm/midgard/Kbuild | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/drivers/gpu/arm/midgard/Kbuild b/drivers/gpu/arm/midgard/Kbuild
+index 3d1d0a5..ef5ad0b 100644
+--- a/drivers/gpu/arm/midgard/Kbuild
++++ b/drivers/gpu/arm/midgard/Kbuild
+@@ -141,7 +141,13 @@ subdir-ccflags-y += $(ccflags-y)
+ # Kernel Modules
+ #
+ obj-$(CONFIG_MALI_MIDGARD) += mali_kbase.o
++# The arbitration module (drivers/gpu/arm/arbitration) is not part of this
++# kernel tree. Only descend into it when it exists, so "make clean" and
++# "make mrproper" don't fail on the missing directory (they visit obj- dirs
++# even when the option is off).
++ifneq ($(wildcard $(src)/../arbitration/Makefile $(src)/../arbitration/Kbuild),)
+ obj-$(CONFIG_MALI_ARBITRATION) += ../arbitration/
++endif
+ obj-$(CONFIG_MALI_KUTF)    += tests/
+ 
+ mali_kbase-y := \
+-- 
+2.43.0
+

@@ -1,0 +1,13 @@
+vendor.sensors.                u:object_r:vendor_sensors_prop:s0
+
+ro.vendor.v4l2_codec2. u:object_r:vendor_max3pro_codec_prop:s0 prefix
+ro.vendor.arm. u:object_r:vendor_max3pro_graphics_prop:s0 prefix
+vendor.mali. u:object_r:vendor_max3pro_graphics_prop:s0 prefix
+# vendor.gralloc.linear_scanout: set by the composer, read by the allocator
+vendor.gralloc. u:object_r:vendor_max3pro_graphics_prop:s0 prefix
+
+# ---- handheld ----
+persist.vendor.max3pro.    u:object_r:vendor_max3pro_prop:s0 prefix string
+# Size of the zram writeback file in use (init.g12b.handheld.rc), shown by
+# Handheld Settings
+vendor.max3pro.            u:object_r:vendor_max3pro_prop:s0 prefix string

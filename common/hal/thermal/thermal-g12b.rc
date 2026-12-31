@@ -1,0 +1,5 @@
+service vendor.thermal-g12b /vendor/bin/hw/android.hardware.thermal-service.g12b
+    class hal
+    user system
+    group system
+    priority -20

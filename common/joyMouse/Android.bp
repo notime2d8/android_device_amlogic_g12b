@@ -1,0 +1,16 @@
+// Right-stick mouse helper for the RGB10 Max 3 Pro (from the Rockchip
+// handheld tree's joyMouse). Started by init.g12b.handheld.rc.
+cc_binary {
+    name: "joyMouse",
+    srcs: ["joyMouse.cpp"],
+    cflags: [
+        "-Wall",
+        "-Wno-unused-result",
+        "-Wno-unused-variable",
+        "-Wno-unused-but-set-variable",
+        "-O2",
+    ],
+    cpp_std: "c++17",
+    shared_libs: ["liblog"],
+    vendor: true,
+}

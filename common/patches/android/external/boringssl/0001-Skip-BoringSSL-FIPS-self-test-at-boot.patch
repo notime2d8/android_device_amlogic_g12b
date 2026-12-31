@@ -1,0 +1,40 @@
+# Project: external/boringssl
+# Group: perf
+# Label: Vendor BoringSSL self-test no longer runs at boot / fails on non-FIPS (losrock)
+# Source: losrock patches (Miyoo Flip), trimmed to the parts that fit the Max 3 Pro
+# Files:
+#   selftest/boringssl_self_test.cpp
+#   selftest/boringssl_self_test.rc
+#
+diff --git a/selftest/boringssl_self_test.cpp b/selftest/boringssl_self_test.cpp
+index b6ccbf3..2dc5b03 100644
+--- a/selftest/boringssl_self_test.cpp
++++ b/selftest/boringssl_self_test.cpp
+@@ -21,8 +21,5 @@
+ // See init.rc for details.
+ // It may also exit before reaching main() if BoringSSL fast tests fail.
+ int main(int, char**) {
+-    if (!FIPS_mode()) {
+-        return 1;  // Fail: BoringSSL not built in FIPS mode.
+-    }
+     return 0;      // Success
+ }
+diff --git a/selftest/boringssl_self_test.rc b/selftest/boringssl_self_test.rc
+index 2f20f80..e69de29 100644
+--- a/selftest/boringssl_self_test.rc
++++ b/selftest/boringssl_self_test.rc
+@@ -1,14 +0,0 @@
+-# Run boringssl self test for each ABI so that later processes can skip it. http://b/139348610
+-import /vendor/etc/boringssl_self_test.${ro.zygote}.rc
+-
+-service boringssl_self_test32_vendor /vendor/bin/boringssl_self_test32
+-    setenv BORINGSSL_SELF_TEST_CREATE_FLAG true # Any nonempty value counts as true
+-    reboot_on_failure reboot,boringssl-self-check-failed
+-    stdio_to_kmsg
+-    user root
+-
+-service boringssl_self_test64_vendor /vendor/bin/boringssl_self_test64
+-    setenv BORINGSSL_SELF_TEST_CREATE_FLAG true # Any nonempty value counts as true
+-    reboot_on_failure reboot,boringssl-self-check-failed
+-    stdio_to_kmsg
+-    user root

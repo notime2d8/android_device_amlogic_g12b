@@ -1,0 +1,129 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] power: supply: rk818_battery: fixes for Android
+
+- Report "online" when USB power is present and valid, and notify userspace when it changes.
+  Android decides "USB powered" from it, which also affects the charge limit and the charger
+  screen.
+- Report the design capacity. CHARGE_FULL_DESIGN was advertised but returned EINVAL.
+- Make the charge-finish capacity sync a debug message: it filled the log.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/drivers/power/supply/rk818_battery.c b/drivers/power/supply/rk818_battery.c
+index 9969741d1..b0ab4f8de 100644
+--- a/drivers/power/supply/rk818_battery.c
++++ b/drivers/power/supply/rk818_battery.c
+@@ -84,7 +84,7 @@
+ #define RK818_SUP_STS_USB_VLIM_EN	BIT(3) /* input voltage limit enable */
+ #define RK818_SUP_STS_USB_ILIM_EN	BIT(2) /* input current limit enable */
+ #define RK818_SUP_STS_USB_EXS		BIT(1) /* USB power connected */
+-#define RK818_SUP_STS_USB_EFF		BIT(0) /* USB fault */
++#define RK818_SUP_STS_USB_EFF		BIT(0) /* USB input voltage valid */
+ 
+ /* RK818_VB_MON_REG */
+ #define PLUG_IN_STS			BIT(6)
+@@ -244,6 +244,9 @@ struct rk818_battery {
+ 	/* USB input current limit state */
+ 	bool	apply_ilim;
+ 
++	/* Last USB online state reported to userspace */
++	bool	usb_online;
++
+ 	/*
+ 	 * Voltage ADC calibration coefficients.
+ 	 * voltage_mV = raw_adc * voltage_k / 1000 + voltage_b
+@@ -439,6 +442,14 @@ static bool rk818_charger_online(struct rk818_battery *di)
+ 	return !!(rk818_read(di, RK818_VB_MON_REG) & PLUG_IN_STS);
+ }
+ 
++static bool rk818_usb_online(struct rk818_battery *di)
++{
++	int sts = rk818_read(di, RK818_SUP_STS_REG);
++
++	return (sts & RK818_SUP_STS_USB_EXS) &&
++	       (sts & RK818_SUP_STS_USB_EFF);
++}
++
+ static int rk818_get_chrg_status(struct rk818_battery *di)
+ {
+ 	return rk818_read(di, RK818_SUP_STS_REG) & RK818_CHG_STS_MASK;
+@@ -1072,7 +1083,7 @@ static void rk818_update_soc(struct rk818_battery *di)
+ 
+ 	if (di->chrg_status == RK818_CHG_STS_TERMINATED &&
+ 	    di->remain_cap_mah != di->fcc_mah) {
+-		dev_info(di->dev, "charge finish: cap %d -> %d mAh\n",
++		dev_dbg(di->dev, "charge finish: cap %d -> %d mAh\n",
+ 			 di->remain_cap_mah, di->fcc_mah);
+ 		rk818_set_coulomb_cap(di, di->fcc_mah);
+ 	}
+@@ -1334,7 +1345,7 @@ static void rk818_battery_work(struct work_struct *work)
+ 	struct rk818_battery *di =
+ 		container_of(work, struct rk818_battery, work.work);
+ 	int prev_dsoc = di->dsoc;
+-	bool is_charging;
++	bool is_charging, usb_online;
+ 	ktime_t now = ktime_get_boottime();
+ 
+ 	if (!di->last_calib ||
+@@ -1350,6 +1361,20 @@ static void rk818_battery_work(struct work_struct *work)
+ 	di->chrg_status    = rk818_get_chrg_status(di);
+ 	rk818_update_temperature(di);
+ 
++	/*
++	 * There is no plug interrupt: report USB attach/detach from the
++	 * monitor, so userspace (healthd) re-reads "online" and the battery
++	 * status without waiting for the next capacity change.
++	 */
++	usb_online = rk818_usb_online(di);
++	if (usb_online != di->usb_online) {
++		di->usb_online = usb_online;
++		if (di->usb_psy)
++			power_supply_changed(di->usb_psy);
++		if (di->charger_psy)
++			power_supply_changed(di->charger_psy);
++	}
++
+ 	/*
+ 	 * Derive is_charging from CHG_STS, not the current sign: during
+ 	 * thermal foldback or at CC->CV transition, the measured current
+@@ -1690,6 +1715,19 @@ static int rk818_usb_power_get_property(struct power_supply *psy,
+ 		val->intval = !!(reg & RK818_SUP_STS_USB_EXS);
+ 		break;
+ 
++	case POWER_SUPPLY_PROP_ONLINE:
++		/*
++		 * healthd decides "USB powered" from this alone.  VBUS present
++		 * and the input voltage valid means the PMIC can draw from it.
++		 */
++		ret = regmap_read(di->regmap, RK818_SUP_STS_REG, &reg);
++		if (ret)
++			return ret;
++
++		val->intval = (reg & RK818_SUP_STS_USB_EXS) &&
++			      (reg & RK818_SUP_STS_USB_EFF);
++		break;
++
+ 	case POWER_SUPPLY_PROP_HEALTH:
+ 		ret = regmap_read(di->regmap, RK818_SUP_STS_REG, &reg);
+ 		if (ret)
+@@ -1785,6 +1823,7 @@ static void rk818_usb_power_external_power_changed(struct power_supply *psy)
+ 
+ static enum power_supply_property rk818_usb_power_props[] = {
+ 	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_ONLINE,
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+ 	POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT,
+@@ -2033,6 +2072,10 @@ static int rk818_charger_get_property(struct power_supply *psy,
+ 		val->intval = di->info->constant_charge_current_max_ua;
+ 		break;
+ 
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		val->intval = di->info->charge_full_design_uah;
++		break;
++
+ 	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
+ 		val->intval = di->info->energy_full_design_uwh;
+ 		return 0;

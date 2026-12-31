@@ -1,0 +1,213 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+/*
+** Copyright 2011, The Android Open Source Project
+**
+** Licensed under the Apache License, Version 2.0 (the "License");
+** you may not use this file except in compliance with the License.
+** You may obtain a copy of the License at
+**
+**     http://www.apache.org/licenses/LICENSE-2.0
+**
+** Unless required by applicable law or agreed to in writing, software
+** distributed under the License is distributed on an "AS IS" BASIS,
+** WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+** See the License for the specific language governing permissions and
+** limitations under the License.
+*/
+-->
+
+<!-- Framework values for the Powkiddy RGB10 Max 3 Pro handheld -->
+<resources>
+
+    <!-- Data-only device: no calls or SMS -->
+    <bool name="config_voice_capable">false</bool>
+    <bool name="config_sms_capable">false</bool>
+
+    <!-- No touchscreen: keep the software navigation bar so Back/Home/Recents
+         are reachable with the stick mouse (L3+R3) -->
+    <bool name="config_showNavigationBar">true</bool>
+
+    <!-- Landscape panel, rotation locked by default -->
+    <bool name="config_allowAllRotations">false</bool>
+    <bool name="config_supportAutoRotation">false</bool>
+
+    <!-- No light sensor; brightness range for the PWM backlight -->
+    <bool name="config_automatic_brightness_available">false</bool>
+    <integer name="config_screenBrightnessSettingMinimum">5</integer>
+    <integer name="config_screenBrightnessSettingDefault">160</integer>
+    <integer name="config_screenBrightnessSettingMaximum">255</integer>
+
+    <!-- Short press of power: sleep. Long press: power menu -->
+    <integer name="config_longPressOnPowerBehavior">1</integer>
+
+    <!-- Multi-window and freeform for emulator + guide side by side -->
+    <bool name="config_supportsMultiWindow">true</bool>
+    <bool name="config_freeformWindowManagement">true</bool>
+
+    <!-- the 5th element "resore-time" indicates the number of milliseconds to delay
+        before automatically restore the default connection.  Set -1 if the connection
+         does not require auto-restore. -->
+    <!-- the 6th element indicates boot-time dependency-met value. -->
+    <string-array translatable="false" name="networkAttributes">
+        <item>"wifi,1,1,1,-1,true"</item>
+        <item>"bluetooth,7,7,0,-1,true"</item>
+        <item>"ethernet,9,9,2,-1,true"</item>
+        <item>"wifi_p2p,13,1,0,-1,true"</item>
+    </string-array>
+
+    <string-array translatable="false" name="radioAttributes">
+        <item>"1,1"</item>
+        <item>"7,1"</item>
+        <item>"9,1"</item>
+    </string-array>
+
+    <!-- Tethering over a USB Wi-Fi dongle, USB or Bluetooth -->
+    <string-array translatable="false" name="config_tether_wifi_regexs">
+        <item>"wlan0"</item>
+        <item>"softap.*"</item>
+    </string-array>
+
+    <string-array translatable="false" name="config_tether_usb_regexs">
+        <item>"usb\\d"</item>
+        <item>"rndis\\d"</item>
+    </string-array>
+
+    <string-array translatable="false" name="config_tether_bluetooth_regexs">
+        <item>"bt-pan"</item>
+    </string-array>
+
+    <integer-array translatable="false" name="config_tether_upstream_types">
+        <item>1</item>
+        <item>7</item>
+        <item>9</item>
+    </integer-array>
+
+    <!-- Headphone jack: the kernel reports it as an input switch
+         (SW_HEADPHONE_INSERT, "HEADPHONE" gpio key). HDMI audio is reported
+         through extcon and needs no setting. -->
+    <bool name="config_useDevInputEventForAudioJack">true</bool>
+
+    <!-- ===== From the Rockchip handheld trees (common/handheld framework overlay) ===== -->
+
+    <!-- Controls: no touchscreen, a D-pad and a Menu (Select) key -->
+    <bool name="config_defaultInTouchMode">false</bool>
+    <bool name="config_hasPermanentDpad">true</bool>
+    <integer name="config_overrideHasPermanentMenuKey">1</integer>
+    <bool name="config_useDefaultFocusHighlight">true</bool>
+    <bool name="config_supportSystemNavigationKeys">true</bool>
+    <bool name="config_swipe_up_gesture_setting_available">false</bool>
+    <bool name="config_navBarCanMove">false</bool>
+    <bool name="config_hideNavBarForKeyboard">false</bool>
+    <!-- Home: long press does nothing, double press opens Recents -->
+    <integer name="config_longPressOnHomeBehavior">0</integer>
+    <integer name="config_doubleTapOnHomeBehavior">1</integer>
+    <bool name="config_hasRecents">true</bool>
+
+    <!-- Power key: short press really sleeps; quick long press (350 ms) opens
+         the power menu, not the assistant -->
+    <integer name="config_shortPressOnPowerBehavior">2</integer>
+    <integer name="config_longPressOnPowerDurationMs">350</integer>
+    <bool name="config_longPressOnPowerForAssistantSettingAvailable">false</bool>
+    <string-array translatable="false" name="config_globalActionsList">
+        <item>power</item>
+        <item>restart</item>
+        <item>settings</item>
+        <item>screenshot</item>
+    </string-array>
+    <!-- Power + volume down is easy to hit while playing -->
+    <bool name="config_enableScreenshotChord">false</bool>
+    <bool name="config_cameraDoubleTapPowerGestureEnabled">false</bool>
+    <bool name="config_volumeHushGestureEnabled">false</bool>
+    <bool name="config_emergencyGestureEnabled">false</bool>
+
+    <!-- Audio -->
+    <bool name="config_useVolumeKeySounds">false</bool>
+    <bool name="config_sendAudioBecomingNoisy">false</bool>
+    <bool name="config_single_volume">true</bool>
+
+    <!-- No radio, no assistant, no sensors for doze/auto power mode -->
+    <bool name="config_mobile_data_capable">false</bool>
+    <bool name="config_carrier_volte_tty_supported">false</bool>
+    <bool name="config_showDefaultAssistant">false</bool>
+    <bool name="config_autoPowerModeUseMotionSensor">false</bool>
+    <bool name="config_dreamsSupported">false</bool>
+    <bool name="config_dozeEnabled">false</bool>
+    <bool name="config_adaptive_sleep_available">false</bool>
+    <string-array name="config_autoTimeSourcesPriority">
+        <item>network</item>
+    </string-array>
+
+    <!-- Battery (4000 mAh) -->
+    <bool name="config_smart_battery_available">true</bool>
+    <bool name="config_batterySdCardAccessibility">true</bool>
+    <bool name="config_defaultBatteryPercentageSetting">true</bool>
+    <integer name="config_criticalBatteryWarningLevel">15</integer>
+    <integer name="config_lowBatteryWarningLevel">35</integer>
+    <integer name="config_lowBatteryAutoTriggerDefaultLevel">25</integer>
+
+    <!-- One user, no lock screen -->
+    <bool name="config_disableLockscreenByDefault">true</bool>
+    <integer name="config_multiuserMaximumUsers">1</integer>
+    <integer name="config_multiuserMaxRunningUsers">1</integer>
+    <bool name="config_enableMultiUserUI">false</bool>
+
+    <!-- USB controllers and storage without a permission prompt each time;
+         USB gadget state from the UDC in sysfs (dwc2 on ff400000.usb) -->
+    <bool name="config_disableUsbPermissionDialogs">true</bool>
+    <bool name="config_enableUdcSysfsUsbStateUpdate">true</bool>
+
+    <!-- Casting and the HDMI output (second display) -->
+    <bool name="config_enableWifiDisplay">false</bool>
+    <bool name="config_supportsMultiDisplay">true</bool>
+    <bool name="config_supportsSystemDecorsOnSecondaryDisplays">true</bool>
+    <bool name="config_supportsSplitScreenMultiWindow">true</bool>
+    <bool name="config_useLegacySplit">false</bool>
+    <integer name="config_respectsActivityMinWidthHeightMultiWindow">-1</integer>
+    <bool name="config_isDesktopModeSupported">true</bool>
+    <bool name="config_isDesktopModeDevOptionSupported">true</bool>
+    <bool name="config_canInternalDisplayHostDesktops">false</bool>
+    <bool name="config_enterDesktopByDefaultOnFreeformDisplay">false</bool>
+    <bool name="config_dragToMaximizeInDesktopMode">false</bool>
+
+    <!-- Lighter UI: no transition animations (animations default to 0%),
+         no rounded window corners, no color fade, smaller task snapshots -->
+    <bool name="config_disableTransitionAnimation">true</bool>
+    <item name="config_appTransitionAnimationDurationScaleDefault" format="float" type="dimen">0</item>
+    <bool name="config_deviceSupportsHighPerfTransitions">false</bool>
+    <bool name="config_supportsRoundedCornersOnWindows">false</bool>
+    <bool name="config_displayColorFadeDisabled">true</bool>
+    <bool name="config_setColorTransformAccelerated">false</bool>
+    <bool name="config_supportsSeamlessRefreshRateSwitching">false</bool>
+    <item name="config_highResTaskSnapshotScale" format="float" type="dimen">0.7</item>
+    <item name="config_lowResTaskSnapshotScale" format="float" type="dimen">0.3</item>
+    <bool name="config_use16BitTaskSnapshotPixelFormat">true</bool>
+    <item name="config_wallpaperMaxScale" format="float" type="dimen">1.00</item>
+    <bool name="config_checkWallpaperAtBoot">false</bool>
+    <bool name="config_quickSettingsSupported">true</bool>
+    <bool name="config_enableNightMode">true</bool>
+
+    <!-- 2 GB RAM: don't pin the launcher, WebView or framework files in
+         memory; let the framework's zram writeback job run -->
+    <integer name="config_pinnerHomePinBytes">0</integer>
+    <integer name="config_pinnerWebviewPinBytes">0</integer>
+    <string-array translatable="false" name="config_defaultPinnerServiceFiles">
+    </string-array>
+    <bool name="config_zramWriteback">true</bool>
+
+    <!-- Losing the TV input must not suspend an otherwise active handheld. -->
+    <bool name="config_cecPowerStateChangeOnActiveSourceLostNone_default">true</bool>
+    <bool name="config_cecPowerStateChangeOnActiveSourceLostStandbyNow_default">false</bool>
+
+    <!-- Unused services -->
+    <bool name="config_enableVirtualDeviceManager">false</bool>
+    <bool name="config_enableSafetyCenter">false</bool>
+    <bool name="config_safetyProtectionEnabled">false</bool>
+    <bool name="config_enableQrCodeScannerOnLockScreen">false</bool>
+
+    <!-- Cap on cached (background) processes. The framework default is 1024, i.e.
+         only lmkd limits them; on 2 GB of RAM a lower cap keeps page tables, slab
+         and cached heaps down. Empty processes are derived from this value. -->
+    <integer name="config_customizedMaxCachedProcesses">20</integer>
+
+</resources>

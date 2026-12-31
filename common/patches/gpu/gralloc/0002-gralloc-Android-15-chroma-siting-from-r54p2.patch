@@ -1,0 +1,90 @@
+From 0195fd8e5f8f3b2a0e60aeb0873de6a22f1e21d5 Mon Sep 17 00:00:00 2001
+From: max3pro <max3pro@localhost>
+Date: Fri, 6 Nov 2026 03:42:16 +0000
+Subject: [PATCH 2/3] gralloc: Android 15+ chroma siting, from r54p2
+
+With PLATFORM_API_LEVEL above 34 the r51p0 metadata code doesn't build:
+get_chroma_siting() has no name for the value, the set() path is left
+with a bare else, and ChromaSiting_CositedVertical/Both are undefined
+while the allocator uses them. Take Arm's r54p2 version of these
+three files: since Android 15 all chroma siting values are standard
+(COSITED_VERTICAL/BOTH included), so the Arm-private type is gone.
+---
+ .../include/idl_common/shared_metadata.h             | 12 +++++++++++-
+ .../idl_common/gralloc_shared/shared_metadata.cpp    |  5 ++++-
+ .../src/idl_common/mapper/mapper_metadata.cpp        |  5 ++++-
+ 3 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/product/wsialloc/android/src/idl_common/gralloc_shared/include/idl_common/shared_metadata.h b/product/wsialloc/android/src/idl_common/gralloc_shared/include/idl_common/shared_metadata.h
+index 3318c7f..52c2b36 100644
+--- a/product/wsialloc/android/src/idl_common/gralloc_shared/include/idl_common/shared_metadata.h
++++ b/product/wsialloc/android/src/idl_common/gralloc_shared/include/idl_common/shared_metadata.h
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright (C) 2020-2024 Arm Limited.
++ * Copyright (C) 2020-2025 Arm Limited.
+  *
+  * Copyright 2016 The Android Open Source Project
+  *
+@@ -53,6 +53,16 @@ const static ExtendableType ChromaSiting_CositedBoth{
+ };
+ #endif /* PLATFORM_API_LEVEL <= 34 */
+ 
++#if PLATFORM_API_LEVEL >= 35
++const static ExtendableType ChromaSiting_CositedVertical{
++	GRALLOC4_STANDARD_CHROMA_SITING,
++	static_cast<int64_t>(aidl::android::hardware::graphics::common::ChromaSiting::COSITED_VERTICAL)
++};
++const static ExtendableType ChromaSiting_CositedBoth{
++	GRALLOC4_STANDARD_CHROMA_SITING,
++	static_cast<int64_t>(aidl::android::hardware::graphics::common::ChromaSiting::COSITED_BOTH)
++};
++#endif /* PLATFORM_API_LEVEL >= 35 */
+ 
+ const static aidl::android::hardware::graphics::common::ExtendableType PlaneLayoutComponentType_DEPTH{
+ 	GRALLOC_ARM_PLANE_LAYOUT_COMPONENT_TYPE_NAME,
+diff --git a/product/wsialloc/android/src/idl_common/gralloc_shared/shared_metadata.cpp b/product/wsialloc/android/src/idl_common/gralloc_shared/shared_metadata.cpp
+index 46afa87..8335b66 100644
+--- a/product/wsialloc/android/src/idl_common/gralloc_shared/shared_metadata.cpp
++++ b/product/wsialloc/android/src/idl_common/gralloc_shared/shared_metadata.cpp
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright (C) 2020-2024 Arm Limited.
++ * Copyright (C) 2020-2025 Arm Limited.
+  *
+  * Copyright 2016 The Android Open Source Project
+  *
+@@ -236,6 +236,9 @@ void get_chroma_siting(const imported_handle *hnd, std::optional<ExtendableType>
+ 		const std::string name =
+ 		    chroma_siting_is_arm_value(value) ? GRALLOC_ARM_CHROMA_SITING_TYPE_NAME : GRALLOC4_STANDARD_CHROMA_SITING;
+ #endif /* PLATFORM_API_LEVEL <= 34 */
++#if PLATFORM_API_LEVEL >= 35
++		const std::string name = GRALLOC4_STANDARD_CHROMA_SITING;
++#endif /* PLATFORM_API_LEVEL >= 35 */
+ 		*chroma_siting = ExtendableType{ name, value };
+ 	}
+ }
+diff --git a/product/wsialloc/android/src/idl_common/mapper/mapper_metadata.cpp b/product/wsialloc/android/src/idl_common/mapper/mapper_metadata.cpp
+index 228c372..b6aa0c1 100644
+--- a/product/wsialloc/android/src/idl_common/mapper/mapper_metadata.cpp
++++ b/product/wsialloc/android/src/idl_common/mapper/mapper_metadata.cpp
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright (C) 2020-2024 Arm Limited.
++ * Copyright (C) 2020-2025 Arm Limited.
+  *
+  * Copyright 2016 The Android Open Source Project
+  *
+@@ -435,6 +435,9 @@ mapper_error set_metadata(const imported_handle *handle, const metadata_descript
+ 				     chroma_siting.name == GRALLOC_ARM_CHROMA_SITING_TYPE_NAME))
+ #endif /* PLATFORM_API_LEVEL <= 34 */
+ /* clang-format off */
++#if PLATFORM_API_LEVEL >= 35
++				if ((chroma_siting.name == GRALLOC4_STANDARD_CHROMA_SITING))
++#endif /* PLATFORM_API_LEVEL >= 35 */
+ 				{
+ 					set_chroma_siting(handle, chroma_siting);
+ 				}
+-- 
+2.43.0
+

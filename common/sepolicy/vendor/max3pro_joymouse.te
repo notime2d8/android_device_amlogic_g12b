@@ -1,0 +1,15 @@
+# joyMouse: reads the built-in gamepad and drives a uinput mouse
+type max3pro_joymouse, domain;
+type max3pro_joymouse_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(max3pro_joymouse)
+
+# Find the gamepad by name and read its events
+allow max3pro_joymouse input_device:dir r_dir_perms;
+allow max3pro_joymouse input_device:chr_file r_file_perms;
+# Create the virtual mouse (/dev/uinput)
+allow max3pro_joymouse uhid_device:chr_file rw_file_perms;
+# Settings
+get_prop(max3pro_joymouse, max3pro_handheld_prop)
+
+# Log any rule still missing instead of breaking the mouse on userdebug
+userdebug_or_eng(`permissive max3pro_joymouse;')

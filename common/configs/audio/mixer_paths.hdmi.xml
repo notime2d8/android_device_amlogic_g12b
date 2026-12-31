@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Independent HDMI card: FRDDR_B PCM 0 -> TDMOUT_C -> TDM_C -> TOHDMITX. -->
+<mixer>
+    <ctl name="FRDDR_B SINK 1 SEL" value="OUT 2" />
+    <ctl name="FRDDR_B SRC 1 EN Switch" value="1" />
+    <ctl name="TDMOUT_C SRC SEL" value="IN 1" />
+    <ctl name="TOHDMITX I2S SRC" value="I2S C" />
+    <ctl name="TOHDMITX Switch" value="0" />
+
+    <path name="hdmi">
+        <ctl name="TOHDMITX I2S SRC" value="I2S C" />
+        <ctl name="TOHDMITX Switch" value="1" />
+    </path>
+</mixer>

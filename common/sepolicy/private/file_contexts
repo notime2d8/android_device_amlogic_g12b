@@ -1,0 +1,2 @@
+# First-boot script (configs/handheld/handheld_disable_unused.sh)
+/system/bin/handheld_disable_unused\.sh  u:object_r:handheld_disableunused_exec:s0

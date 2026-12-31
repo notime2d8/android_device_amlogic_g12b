@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          xmlns:tools="http://schemas.android.com/tools"
+    package="org.lineageos.settings.device"
+    android:sharedUserId="android.uid.system" >
+
+    <!-- Restart after changing the RAM extension size -->
+    <uses-permission android:name="android.permission.REBOOT" />
+    <!-- Lid action (Settings.Global.lid_behavior) -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <!-- Live status line overlay -->
+    <uses-permission android:name="android.permission.INTERNAL_SYSTEM_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Right-stick mouse first-run notice -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Platform-only per-display settings; the app is platform signed. -->
+    <uses-permission android:name="android.permission.MANAGE_DISPLAYS" />
+    <uses-permission android:name="android.permission.MODIFY_USER_PREFERRED_DISPLAY_MODE" />
+    <uses-permission android:name="android.permission.SET_ORIENTATION" />
+    <uses-permission android:name="android.permission.HDMI_CEC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Launcher on HDMI (DockService) -->
+    <uses-permission android:name="android.permission.MANAGE_ROLE_HOLDERS" />
+    <!-- No REAL_GET_TASKS: it is signature|privileged, so it would need a privapp
+         allowlist entry (system_server refuses to boot without one), and the
+         app already sees all tasks because it runs as the system uid. -->
+    
+    <uses-sdk
+        android:minSdkVersion="33"
+        android:targetSdkVersion="33"/>
+        
+    <application
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/advanced_settings"
+        android:theme="@style/AppTheme">
+
+        <activity
+            android:name=".DeviceSettingsActivity"
+            android:theme="@style/Theme.SubSettingsBase"
+            android:launchMode="singleTask"
+            android:exported="true" >
+            <intent-filter>
+                <action android:name="com.android.settings.action.IA_SETTINGS" />
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data
+                android:name="com.android.settings.category"
+                android:value="com.android.settings.category.ia.homepage" />
+            <!-- Show at the top of the Apps / Notifications / Sound / Display
+                 card on the Settings home page, just below Network and
+                 Connected devices (those items use orders -60 .. -10). -->
+            <meta-data
+                android:name="com.android.settings.group_key"
+                android:value="top_level_personalize_category" />
+            <meta-data
+                android:name="com.android.settings.order"
+                android:value="-70" />
+            <meta-data
+                android:name="com.android.settings.icon"
+                android:resource="@drawable/ic_handheld_settings" />
+            <meta-data
+                android:name="com.android.settings.summary"
+                android:resource="@string/advanced_settings_summary" />                
+        </activity>
+
+        <service
+            android:name=".StatusOverlayService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Performance overlay showing CPU/GPU frequency and temperature" />
+        </service>
+
+        <service
+            android:name=".DockService"
+            android:exported="false" />
+
+        <!-- Settings search (Settings > search finds Handheld Settings entries) -->
+        <provider
+            android:name=".DeviceSettingsSearchIndexablesProvider"
+            android:authorities="org.lineageos.settings.device"
+            android:multiprocess="false"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.READ_SEARCH_INDEXABLES"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.content.action.SEARCH_INDEXABLES_PROVIDER" />
+            </intent-filter>
+        </provider>
+
+        <receiver
+            android:name=".BootCompletedReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <activity-alias
+            android:name=".DeviceSettings"
+            android:targetActivity="DeviceSettingsActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity-alias>
+
+    </application>
+</manifest>

@@ -1,0 +1,50 @@
+# Project: packages/modules/Permission
+# Group: handheld
+# Label: Permission dialogs focus Allow so A presses it straight away with the D-pad (GammaOS)
+# Source: losrock patches (Miyoo Flip), trimmed to the parts that fit the Max 3 Pro
+# Files:
+#   PermissionController/src/com/android/permissioncontroller/permission/ui/handheld/GrantPermissionsViewHandlerImpl.kt
+#
+diff --git a/PermissionController/src/com/android/permissioncontroller/permission/ui/handheld/GrantPermissionsViewHandlerImpl.kt b/PermissionController/src/com/android/permissioncontroller/permission/ui/handheld/GrantPermissionsViewHandlerImpl.kt
+index 8fd432f..bd2022a 100644
+--- a/PermissionController/src/com/android/permissioncontroller/permission/ui/handheld/GrantPermissionsViewHandlerImpl.kt
++++ b/PermissionController/src/com/android/permissioncontroller/permission/ui/handheld/GrantPermissionsViewHandlerImpl.kt
+@@ -369,6 +369,38 @@ class GrantPermissionsViewHandlerImpl(
+             }
+             buttons[pos]?.requestLayout()
+         }
++        focusFirstVisibleButton()
++    }
++
++    /**
++     * losrock (from GammaOS): on a handheld used with the d-pad (not in touch mode), focus the
++     * first visible button so A (which falls back to DPAD_CENTER) can press it straight away
++     * instead of the first d-pad press only finding a starting point. Does nothing in touch mode
++     * or when a button already has focus, so taps and the user's own d-pad choice are unaffected.
++     */
++    private fun focusFirstVisibleButton() {
++        if (buttons.any { it?.isFocused == true }) {
++            return
++        }
++        // Allow first, then the other allow variants, then Deny.
++        val priority =
++            intArrayOf(
++                ALLOW_BUTTON,
++                ALLOW_ALWAYS_BUTTON,
++                ALLOW_FOREGROUND_BUTTON,
++                ALLOW_ONE_TIME_BUTTON,
++                ALLOW_ALL_BUTTON,
++                ALLOW_SELECTED_BUTTON,
++                DENY_BUTTON,
++                DENY_AND_DONT_ASK_AGAIN_BUTTON,
++            )
++        for (pos in priority) {
++            val button = buttons.getOrNull(pos) ?: continue
++            if (button.visibility == View.VISIBLE) {
++                button.requestFocus()
++                return
++            }
++        }
+     }
+ 
+     override fun hasLocationAccuracyButtonBeenClicked(): Boolean = isLocationAccuracyButtonClicked

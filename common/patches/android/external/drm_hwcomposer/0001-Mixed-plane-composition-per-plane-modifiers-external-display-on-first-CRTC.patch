@@ -1,0 +1,1385 @@
+# Project: external/drm_hwcomposer
+# Group: handheld
+# Label: Enable safe mixed RGB/video composition on Max3Pro; AFBC scanout on planes that decode it, GPU composition elsewhere; HDMI on the first CRTC (VIU1) while plugged in, panel back on it when unplugged
+# Source: Meson plane capability fallback, plane retention and scaled-RGB policy; per-plane IN_FORMATS modifier check, linear-scanout hint for gralloc; vendor.hwc.drm.external_on_first_crtc: preferred CRTC per connector, display rebind on hotplug
+#
+
+diff --git a/Android.bp b/Android.bp
+index 4183e34..2ad43d5 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -310,6 +310,11 @@ cc_test_host {
+         "compositor/FlatteningController.cpp",
+         "compositor/FlatteningControllerTests.cpp",
+         "compositor/FlatteningEventAtomReporter.cpp",
++        "compositor/GenericCompositionPlanner.cpp",
++        "compositor/GenericCompositionPlannerTest.cpp",
++        "compositor/CompositionPlanner.cpp",
++        "compositor/LayerToPlaneJoiningPlan.cpp",
++        "compositor/LayerToPlaneJoiningPlanTest.cpp",
+         "compositor/GenericLayerMapperCompositionPlanner.cpp",
+         "compositor/GenericLayerMapperCompositionPlannerTest.cpp",
+         "compositor/mapper/CursorLayerMapper.cpp",
+diff --git a/bufferinfo/BufferInfoGetter.cpp b/bufferinfo/BufferInfoGetter.cpp
+index 415eda4..50805c4 100644
+--- a/bufferinfo/BufferInfoGetter.cpp
++++ b/bufferinfo/BufferInfoGetter.cpp
+@@ -101,11 +101,25 @@ uint32_t LegacyBufferInfoGetter::ConvertHalFormatToDrm(uint32_t hal_format) {
+ bool BufferInfoGetter::IsDrmFormatRgb(uint32_t drm_format) {
+   switch (drm_format) {
+     case DRM_FORMAT_ARGB8888:
++    case DRM_FORMAT_XRGB8888:
++    case DRM_FORMAT_RGBA8888:
++    case DRM_FORMAT_RGBX8888:
++    case DRM_FORMAT_BGRA8888:
++    case DRM_FORMAT_BGRX8888:
+     case DRM_FORMAT_XBGR8888:
+     case DRM_FORMAT_ABGR8888:
+     case DRM_FORMAT_BGR888:
++    case DRM_FORMAT_RGB888:
++    case DRM_FORMAT_RGB565:
+     case DRM_FORMAT_BGR565:
++    case DRM_FORMAT_XRGB2101010:
++    case DRM_FORMAT_ARGB2101010:
++    case DRM_FORMAT_XBGR2101010:
+     case DRM_FORMAT_ABGR2101010:
++    case DRM_FORMAT_RGBA1010102:
++    case DRM_FORMAT_RGBX1010102:
++    case DRM_FORMAT_BGRA1010102:
++    case DRM_FORMAT_BGRX1010102:
+       return true;
+     default:
+       return false;
+diff --git a/compositor/GenericCompositionPlanner.cpp b/compositor/GenericCompositionPlanner.cpp
+index 32c7e22..b71bf26 100644
+--- a/compositor/GenericCompositionPlanner.cpp
++++ b/compositor/GenericCompositionPlanner.cpp
+@@ -19,6 +19,7 @@
+ #include <tuple>
+ #include <vector>
+ 
++#include "bufferinfo/BufferInfoGetter.h"
+ #include "compositor/FlatteningController.h"
+ #include "compositor/LayerData.h"
+ #include "drm/DrmPlane.h"
+@@ -97,6 +98,30 @@ auto GenericCompositionPlanner::ValidateDisplay(
+                                                         use_cursor_plane);
+   bool success = validate_and_test();
+ 
++  // Plane count is only an upper bound: formats, transforms and shared
++  // hardware constraints may make some planes unusable for this layer stack.
++  // Retry with larger contiguous client ranges before flattening everything.
++  const size_t initial_client_start = client_start;
++  const size_t initial_client_size = client_size;
++  size_t plane_budget = std::min(display->GetNumAvailablePlanes(),
++                                 layers.size());
++  while (!success && plane_budget > 1) {
++    --plane_budget;
++    auto [next_start, next_size] = GetExtraClientRange(plane_budget, layers,
++                                                       initial_client_start,
++                                                       initial_client_size,
++                                                       use_cursor_plane);
++    if (next_size == layers.size()) {
++      break;  // Preserve the final failed-validation fallback and its stats.
++    }
++    if (next_start == client_start && next_size == client_size) {
++      continue;
++    }
++    client_start = next_start;
++    client_size = next_size;
++    success = validate_and_test();
++  }
++
+   // Cursor fallback: convert all non-cursor layers to client composition and
+   // reattempt. (Cursor layer is preserved as _either_ cursor _or_ device
+   // composited.)
+@@ -140,8 +165,8 @@ std::tuple<size_t, size_t> GenericCompositionPlanner::GetClientLayers(
+     }
+   }
+ 
+-  return GetExtraClientRange(display, layers, client_start, client_size,
+-                             use_cursor_plane);
++  return GetExtraClientRange(display->GetNumAvailablePlanes(), layers,
++                             client_start, client_size, use_cursor_plane);
+ }
+ 
+ bool GenericCompositionPlanner::IsClientLayer(const ICompositorDisplay* display,
+@@ -149,7 +174,10 @@ bool GenericCompositionPlanner::IsClientLayer(const ICompositorDisplay* display,
+   return !HardwareSupportsLayerType(layer->GetSfType()) ||
+          !layer->IsLayerUsableAsDevice() || display->CtmByGpu() ||
+          (layer->GetLayerData().pi.RequireScalingOrPhasing() &&
+-          display->ForcedScalingWithGpu());
++          (display->ForcedScalingWithGpu() ||
++           (display->ForcedRgbScalingWithGpu() && layer->GetLayerData().bi &&
++            BufferInfoGetter::IsDrmFormatRgb(
++                layer->GetLayerData().bi->format))));
+ }
+ 
+ bool GenericCompositionPlanner::HardwareSupportsLayerType(
+@@ -188,10 +216,8 @@ auto GenericCompositionPlanner::GetCompositionTypes(
+ }
+ 
+ std::tuple<size_t, size_t> GenericCompositionPlanner::GetExtraClientRange(
+-    const ICompositorDisplay* display,
+-    const std::vector<const HwcLayer*>& layers, size_t client_start,
+-    size_t client_size, bool use_cursor_plane) {
+-  size_t avail_planes = display->GetNumAvailablePlanes();
++    size_t avail_planes, const std::vector<const HwcLayer*>& layers,
++    size_t client_start, size_t client_size, bool use_cursor_plane) {
+   size_t layers_size = layers.size();
+ 
+   // Cursor plane is not counted among |avail_planes|, so the cursor layer
+diff --git a/compositor/GenericCompositionPlanner.h b/compositor/GenericCompositionPlanner.h
+index be71b82..1ff2942 100644
+--- a/compositor/GenericCompositionPlanner.h
++++ b/compositor/GenericCompositionPlanner.h
+@@ -45,9 +45,8 @@ class GenericCompositionPlanner : public CompositionPlanner {
+   static uint32_t CalcPixOps(const std::vector<const HwcLayer*>& layers,
+                              size_t first_z, size_t size);
+   static std::tuple<size_t, size_t> GetExtraClientRange(
+-      const ICompositorDisplay* display,
+-      const std::vector<const HwcLayer*>& layers, size_t client_start,
+-      size_t client_size, bool use_cursor_plane);
++      size_t avail_planes, const std::vector<const HwcLayer*>& layers,
++      size_t client_start, size_t client_size, bool use_cursor_plane);
+ };
+ 
+ }  // namespace android::drm_hwcomposer
+diff --git a/compositor/GenericCompositionPlannerTest.cpp b/compositor/GenericCompositionPlannerTest.cpp
+new file mode 100644
+index 0000000..9d1f8f4
+--- /dev/null
++++ b/compositor/GenericCompositionPlannerTest.cpp
+@@ -0,0 +1,193 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "compositor/CompositorTestUtils.h"
++#include "compositor/GenericCompositionPlanner.h"
++#include "drm/DrmTestUtils.h"
++
++#include <gmock/gmock.h>
++#include <algorithm>
++
++namespace android::drm_hwcomposer {
++namespace {
++using ::testing::_;
++using ::testing::NiceMock;
++using ::testing::Return;
++
++class PolicyDisplay : public NiceMock<MockCompositorDisplay> {
++ public:
++  bool ForcedRgbScalingWithGpu() const override {
++    return scale_rgb_with_gpu;
++  }
++  bool scale_rgb_with_gpu = false;
++};
++
++class GenericCompositionPlannerTest : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    ON_CALL(display_, GetFlatCon()).WillByDefault(Return(nullptr));
++    ON_CALL(display_, CtmByGpu()).WillByDefault(Return(false));
++    ON_CALL(display_, ForcedScalingWithGpu()).WillByDefault(Return(false));
++    ON_CALL(display_, GetNumAvailablePlanes()).WillByDefault(Return(4));
++    ON_CALL(display_, GetCursorPlane()).WillByDefault(Return(nullptr));
++  }
++
++  HwcLayer MakeLayer(uint32_t z,
++                     CompositionType type = CompositionType::kDevice) {
++    return CompositorTestUtils::CreateLayer(&display_,
++                                            IRect{.left = 0,
++                                                  .top = 0,
++                                                  .right = 100,
++                                                  .bottom = 100},
++                                            z, type);
++  }
++
++  static size_t Count(const CompositionPlanner::ValidatedComposition& c,
++                      CompositionType type) {
++    return std::count_if(c.composition_types.begin(), c.composition_types.end(),
++                         [type](const auto& entry) {
++                           return entry.second == type;
++                         });
++  }
++
++  PolicyDisplay display_;
++  GenericCompositionPlanner planner_;
++};
++
++TEST_F(GenericCompositionPlannerTest, MixedPlaneFormatsKeepOneRgbOverlay) {
++  auto a = MakeLayer(0);
++  auto b = MakeLayer(1);
++  auto c = MakeLayer(2);
++  ON_CALL(display_, GetOrderLayersByZPos())
++      .WillByDefault(Return(std::vector<const HwcLayer*>{&a, &b, &c}));
++  // Four planes exist, but only two can scan out RGB, including client target.
++  EXPECT_CALL(display_, TestComposition(_)).WillRepeatedly([](auto& candidate) {
++    size_t rgb_planes = Count(candidate, CompositionType::kDevice);
++    if (Count(candidate, CompositionType::kClient) != 0)
++      ++rgb_planes;
++    return rgb_planes <= 2;
++  });
++  auto result = planner_.ValidateDisplay(&display_);
++  EXPECT_EQ(Count(result, CompositionType::kDevice), 1U);
++  EXPECT_EQ(Count(result, CompositionType::kClient), 2U);
++}
++
++TEST_F(GenericCompositionPlannerTest, RetryPreservesRequiredClientLayer) {
++  auto a = MakeLayer(0);
++  auto b = MakeLayer(1, CompositionType::kClient);
++  auto c = MakeLayer(2);
++  ON_CALL(display_, GetOrderLayersByZPos())
++      .WillByDefault(Return(std::vector<const HwcLayer*>{&a, &b, &c}));
++  EXPECT_CALL(display_, TestComposition(_)).WillRepeatedly([](auto& candidate) {
++    return Count(candidate, CompositionType::kDevice) <= 1;
++  });
++  auto result = planner_.ValidateDisplay(&display_);
++  EXPECT_EQ(result.composition_types.at(&b), CompositionType::kClient);
++  EXPECT_EQ(Count(result, CompositionType::kDevice), 1U);
++  EXPECT_EQ(Count(result, CompositionType::kClient), 2U);
++}
++
++TEST_F(GenericCompositionPlannerTest, RetryPreservesDedicatedCursor) {
++  auto a = MakeLayer(0);
++  auto b = MakeLayer(1);
++  auto c = MakeLayer(2);
++  auto cursor = MakeLayer(3, CompositionType::kCursor);
++  ON_CALL(display_, GetOrderLayersByZPos())
++      .WillByDefault(Return(std::vector<const HwcLayer*>{&a, &b, &c, &cursor}));
++  FakeDrmDevice device;
++  auto plane = std::make_shared<FakeDrmPlane>(device, DRM_PLANE_TYPE_CURSOR);
++  plane->is_valid_ = true;
++  ON_CALL(display_, GetCursorPlane())
++      .WillByDefault(Return(plane->BindPipeline(nullptr)));
++  EXPECT_CALL(display_, TestComposition(_)).WillRepeatedly([](auto& candidate) {
++    return Count(candidate, CompositionType::kDevice) <= 1;
++  });
++  auto result = planner_.ValidateDisplay(&display_);
++  EXPECT_EQ(result.composition_types.at(&cursor), CompositionType::kCursor);
++  EXPECT_TRUE(result.cursor_plane_validated);
++  EXPECT_EQ(Count(result, CompositionType::kDevice), 1U);
++  EXPECT_EQ(Count(result, CompositionType::kClient), 2U);
++}
++
++TEST_F(GenericCompositionPlannerTest, RejectedPlansStillFallBackToAllClient) {
++  auto a = MakeLayer(0);
++  auto b = MakeLayer(1);
++  auto c = MakeLayer(2);
++  ON_CALL(display_, GetOrderLayersByZPos())
++      .WillByDefault(Return(std::vector<const HwcLayer*>{&a, &b, &c}));
++  EXPECT_CALL(display_, TestComposition(_))
++      .Times(2)
++      .WillRepeatedly(Return(false));
++  auto result = planner_.ValidateDisplay(&display_);
++  EXPECT_EQ(Count(result, CompositionType::kClient), 3U);
++}
++
++TEST_F(GenericCompositionPlannerTest, SuccessfulPlanDoesNotRetry) {
++  auto a = MakeLayer(0);
++  auto b = MakeLayer(1);
++  auto c = MakeLayer(2);
++  ON_CALL(display_, GetOrderLayersByZPos())
++      .WillByDefault(Return(std::vector<const HwcLayer*>{&a, &b, &c}));
++  EXPECT_CALL(display_, TestComposition(_)).Times(1).WillOnce(Return(true));
++  auto result = planner_.ValidateDisplay(&display_);
++  EXPECT_EQ(Count(result, CompositionType::kDevice), 3U);
++}
++
++TEST_F(GenericCompositionPlannerTest,
++       ScaledRgbPolicyKeepsVideoScalingOnDevice) {
++  ON_CALL(display_, TestComposition(_)).WillByDefault(Return(true));
++  for (uint32_t format :
++       {DRM_FORMAT_ABGR8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_RGBA8888,
++        DRM_FORMAT_RGB565, DRM_FORMAT_NV12, DRM_FORMAT_NV21, DRM_FORMAT_YUV420,
++        DRM_FORMAT_P010}) {
++    SCOPED_TRACE(format);
++    auto layer = CompositorTestUtils::CreateLayer(&display_,
++                                                  IRect{.left = 0,
++                                                        .top = 0,
++                                                        .right = 100,
++                                                        .bottom = 100},
++                                                  0, CompositionType::kDevice,
++                                                  1.0F, format);
++    layer.SetLayerProperties(HwcLayer::LayerProperties{
++        .source_crop = SrcRectInfo{
++            .f_rect = FRect{.left = 0, .top = 0, .right = 50, .bottom = 50}}});
++    ON_CALL(display_, GetOrderLayersByZPos())
++        .WillByDefault(Return(std::vector<const HwcLayer*>{&layer}));
++    display_.scale_rgb_with_gpu = false;
++    EXPECT_EQ(planner_.ValidateDisplay(&display_).composition_types.at(&layer),
++              CompositionType::kDevice);
++    display_.scale_rgb_with_gpu = true;
++    const bool rgb = format == DRM_FORMAT_ABGR8888 ||
++                     format == DRM_FORMAT_XRGB8888 ||
++                     format == DRM_FORMAT_RGBA8888 ||
++                     format == DRM_FORMAT_RGB565;
++    EXPECT_EQ(planner_.ValidateDisplay(&display_).composition_types.at(&layer),
++              rgb ? CompositionType::kClient : CompositionType::kDevice);
++  }
++}
++
++TEST_F(GenericCompositionPlannerTest,
++       RgbScalingPolicyKeepsUnscaledRgbOnDevice) {
++  display_.scale_rgb_with_gpu = true;
++  auto layer = MakeLayer(0);
++  ON_CALL(display_, GetOrderLayersByZPos())
++      .WillByDefault(Return(std::vector<const HwcLayer*>{&layer}));
++  EXPECT_CALL(display_, TestComposition(_)).WillOnce(Return(true));
++  EXPECT_EQ(planner_.ValidateDisplay(&display_).composition_types.at(&layer),
++            CompositionType::kDevice);
++}
++}  // namespace
++}  // namespace android::drm_hwcomposer
+diff --git a/compositor/GenericLayerMapperCompositionPlanner.cpp b/compositor/GenericLayerMapperCompositionPlanner.cpp
+index 4171cfc..7a146fd 100644
+--- a/compositor/GenericLayerMapperCompositionPlanner.cpp
++++ b/compositor/GenericLayerMapperCompositionPlanner.cpp
+@@ -18,6 +18,7 @@
+ #include <algorithm>
+ #include <vector>
+ 
++#include "bufferinfo/BufferInfoGetter.h"
+ #include "compositor/FlatteningController.h"
+ #include "compositor/LayerData.h"
+ #include "drm/DrmPlane.h"
+@@ -229,7 +230,10 @@ bool GenericLayerMapperCompositionPlanner::MustBeClientComposited(
+   return !HardwareSupportsLayerType(layer->GetSfType()) ||
+          !layer->IsLayerUsableAsDevice() || display->CtmByGpu() ||
+          (layer->GetLayerData().pi.RequireScalingOrPhasing() &&
+-          display->ForcedScalingWithGpu());
++          (display->ForcedScalingWithGpu() ||
++           (display->ForcedRgbScalingWithGpu() && layer->GetLayerData().bi &&
++            BufferInfoGetter::IsDrmFormatRgb(
++                layer->GetLayerData().bi->format))));
+ }
+ 
+ bool GenericLayerMapperCompositionPlanner::HardwareSupportsLayerType(
+diff --git a/compositor/ICompositorDisplay.h b/compositor/ICompositorDisplay.h
+index 0e6df24..f9e95a7 100644
+--- a/compositor/ICompositorDisplay.h
++++ b/compositor/ICompositorDisplay.h
+@@ -43,11 +43,21 @@ class ICompositorDisplay {
+   virtual size_t GetNumAvailablePlanes() const = 0;
+   virtual std::shared_ptr<BindingOwner<DrmPlane>> GetCursorPlane() const = 0;
+ 
++  // Whether at least one plane of this display takes the layer's buffer
++  // format and layout (modifier). False for e.g. an AFBC buffer on a CRTC
++  // whose planes only take linear buffers: the GPU has to compose it.
++  virtual bool CanScanOut(const LayerData & /*layer*/) const {
++    return true;
++  }
++
+   virtual bool TestComposition(
+       CompositionPlanner::ValidatedComposition &composition) const = 0;
+ 
+   virtual bool CtmByGpu() const = 0;
+   virtual bool ForcedScalingWithGpu() const = 0;
++  virtual bool ForcedRgbScalingWithGpu() const {
++    return false;
++  }
+ 
+   // Returns the currently configured display resolution as {width, height}.
+   virtual std::pair<uint32_t, uint32_t> GetSize() const = 0;
+diff --git a/compositor/LayerToPlaneJoiningPlan.cpp b/compositor/LayerToPlaneJoiningPlan.cpp
+index 9e33d87..81e8058 100644
+--- a/compositor/LayerToPlaneJoiningPlan.cpp
++++ b/compositor/LayerToPlaneJoiningPlan.cpp
+@@ -16,6 +16,8 @@
+ 
+ #include "LayerToPlaneJoiningPlan.h"
+ 
++#include <algorithm>
++
+ #include "compositor/LayerData.h"
+ #include "drm/DrmDisplayPipeline.h"
+ #include "drm/DrmPlane.h"
+@@ -29,19 +31,34 @@ auto LayerToPlaneJoiningPlan::CreateLayerToPlaneJoiningPlan(
+   auto plan = std::make_unique<LayerToPlaneJoiningPlan>();
+ 
+   auto [avail_planes, cursor_plane] = pipe.GetUsablePlanes();
++  // Few planes scan out compressed buffers (on Meson G12 only OSD1 decodes
++  // AFBC). When a layer needs one, try the other planes first, so linear
++  // layers below it leave that plane free.
++  if (std::any_of(composition.begin(), composition.end(),
++                  [](const LayerData &layer) {
++                    return layer.bi &&
++                           !DrmPlane::IsLinearModifier(layer.bi->modifiers[0]);
++                  })) {
++    std::stable_partition(avail_planes.begin(), avail_planes.end(),
++                          [](const auto &candidate) {
++                            return !candidate->Get()
++                                        ->SupportsNonLinearModifiers();
++                          });
++  }
+ 
+   int z_pos = 0;
+   for (auto &dhl : composition) {
+-    std::shared_ptr<BindingOwner<DrmPlane>> plane;
+-    /* Skip unsupported planes */
+-    do {
+-      if (avail_planes.empty()) {
+-        return {};
+-      }
+-
+-      plane = *avail_planes.begin();
+-      avail_planes.erase(avail_planes.begin());
+-    } while (!plane->Get()->IsValidForLayer(&dhl));
++    // A plane that cannot scan out this layer may still be needed by a later
++    // layer (for example, RGB controls above an NV12 video underlay).
++    auto it = std::find_if(avail_planes.begin(), avail_planes.end(),
++                           [&dhl](const auto &candidate) {
++                             return candidate->Get()->IsValidForLayer(&dhl);
++                           });
++    if (it == avail_planes.end()) {
++      return {};
++    }
++    auto plane = *it;
++    avail_planes.erase(it);
+ 
+     LayerToPlaneJoining joining = {
+         .layer = std::move(dhl),
+diff --git a/compositor/LayerToPlaneJoiningPlanTest.cpp b/compositor/LayerToPlaneJoiningPlanTest.cpp
+new file mode 100644
+index 0000000..0cccb9a
+--- /dev/null
++++ b/compositor/LayerToPlaneJoiningPlanTest.cpp
+@@ -0,0 +1,77 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "compositor/LayerData.h"
++#include "compositor/LayerToPlaneJoiningPlan.h"
++#include "drm/DrmDisplayPipeline.h"
++#include "drm/DrmTestUtils.h"
++
++#include <drm/drm_fourcc.h>
++#include <gtest/gtest.h>
++
++namespace android::drm_hwcomposer {
++namespace {
++class FormatPlane : public FakeDrmPlane {
++ public:
++  FormatPlane(DrmDevice& dev, uint32_t type, uint32_t format)
++      : FakeDrmPlane(dev, type), format_(format) {
++  }
++  bool IsValidForLayer(const LayerData* layer) override {
++    return layer->bi && layer->bi->format == format_;
++  }
++
++ private:
++  uint32_t format_;
++};
++
++TEST(LayerToPlaneJoiningPlanTest, VideoUnderlaysDoNotConsumeRgbPlanes) {
++  FakeDrmDevice device;
++  device.AddEncoder(std::make_unique<FakeDrmEncoder>(1, 1));
++  device.AddCrtc(std::make_unique<FakeDrmCrtc>(1));
++  device.AddConnector(std::make_unique<FakeDrmConnector>(&device, 1));
++  auto rgb = std::make_unique<FormatPlane>(device, DRM_PLANE_TYPE_PRIMARY,
++                                           DRM_FORMAT_ABGR8888);
++  auto* rgb_ptr = rgb.get();
++  device.AddPlane(std::move(rgb));
++  device.AddPlane(std::make_unique<FormatPlane>(device, DRM_PLANE_TYPE_OVERLAY,
++                                                DRM_FORMAT_ABGR8888));
++  auto vd1 = std::make_unique<FormatPlane>(device, DRM_PLANE_TYPE_OVERLAY,
++                                           DRM_FORMAT_NV12);
++  auto* vd1_ptr = vd1.get();
++  device.AddPlane(std::move(vd1));
++  auto vd2 = std::make_unique<FormatPlane>(device, DRM_PLANE_TYPE_OVERLAY,
++                                           DRM_FORMAT_NV12);
++  auto* vd2_ptr = vd2.get();
++  device.AddPlane(std::move(vd2));
++  auto pipeline = DrmDisplayPipeline::CreatePipeline(
++      *device.GetConnectors()[0]);
++  ASSERT_NE(pipeline, nullptr);
++
++  LayerData video;
++  video.bi = BufferInfo{.format = DRM_FORMAT_NV12};
++  LayerData controls;
++  controls.bi = BufferInfo{.format = DRM_FORMAT_ABGR8888};
++  auto plan = LayerToPlaneJoiningPlan::
++      CreateLayerToPlaneJoiningPlan(*pipeline, {video, video, controls},
++                                    std::nullopt);
++  ASSERT_NE(plan, nullptr);
++  ASSERT_EQ(plan->plan.size(), 3U);
++  EXPECT_EQ(plan->plan[0].plane->Get(), vd1_ptr);
++  EXPECT_EQ(plan->plan[1].plane->Get(), vd2_ptr);
++  EXPECT_EQ(plan->plan[2].plane->Get(), rgb_ptr);
++}
++}  // namespace
++}  // namespace android::drm_hwcomposer
+diff --git a/drm/DrmConnector.cpp b/drm/DrmConnector.cpp
+index d116991..570b820 100644
+--- a/drm/DrmConnector.cpp
++++ b/drm/DrmConnector.cpp
+@@ -19,6 +19,7 @@
+ #include <drm/drm_mode.h>
+ #include <xf86drmMode.h>
+ 
++#include <algorithm>
+ #include <array>
+ #include <cerrno>
+ #include <cinttypes>
+@@ -216,6 +217,13 @@ bool DrmConnector::SupportsEncoder(DrmEncoder &enc) const {
+   return false;
+ }
+ 
++bool DrmConnector::CanUseCrtc(DrmCrtc &crtc) const {
++  const auto &encoders = GetDev().GetEncoders();
++  return std::any_of(encoders.begin(), encoders.end(), [&](const auto &enc) {
++    return SupportsEncoder(*enc) && enc->SupportsCrtc(crtc);
++  });
++}
++
+ bool DrmConnector::IsInternal() const {
+   auto type = connector_->connector_type;
+   return type == DRM_MODE_CONNECTOR_Unknown ||
+diff --git a/drm/DrmConnector.h b/drm/DrmConnector.h
+index 00d05b4..3dc838a 100644
+--- a/drm/DrmConnector.h
++++ b/drm/DrmConnector.h
+@@ -68,6 +68,19 @@ class DrmConnector : public PipelineBindable<DrmConnector> {
+ 
+   bool SupportsEncoder(DrmEncoder &enc) const;
+ 
++  // Whether one of this connector's encoders can be driven by |crtc|.
++  bool CanUseCrtc(DrmCrtc &crtc) const;
++
++  // The CRTC a new pipeline for this connector should take, nullptr for no
++  // preference. Set by ResourceManager.
++  void SetPreferredCrtc(DrmCrtc *crtc) {
++    preferred_crtc_ = crtc;
++  }
++
++  auto *GetPreferredCrtc() const {
++    return preferred_crtc_;
++  }
++
+   bool IsInternal() const;
+   bool IsExternal() const;
+   bool IsWriteback() const;
+@@ -154,6 +167,8 @@ class DrmConnector : public PipelineBindable<DrmConnector> {
+   auto GetPanelOrientation() -> std::optional<PanelOrientation>;
+ 
+  private:
++  DrmCrtc *preferred_crtc_ = nullptr;
++
+   DrmConnector(DrmModeConnectorUnique connector, DrmDevice *drm,
+                uint32_t index);
+ 
+diff --git a/drm/DrmDisplayPipeline.cpp b/drm/DrmDisplayPipeline.cpp
+index 1c5b7e1..c3b18e8 100644
+--- a/drm/DrmDisplayPipeline.cpp
++++ b/drm/DrmDisplayPipeline.cpp
+@@ -114,6 +114,21 @@ static auto TryCreatePipelineUsingEncoder(DrmDevice &dev, DrmConnector &conn,
+ auto DrmDisplayPipeline::CreatePipeline(DrmConnector &connector)
+     -> std::unique_ptr<DrmDisplayPipeline> {
+   auto &dev = connector.GetDev();
++
++  /* The CRTC the resource manager wants for this connector, if any */
++  if (auto *preferred = connector.GetPreferredCrtc()) {
++    for (const auto &enc : dev.GetEncoders()) {
++      if (connector.SupportsEncoder(*enc) && enc->SupportsCrtc(*preferred)) {
++        auto pipeline = TryCreatePipeline(dev, connector, *enc, *preferred);
++        if (pipeline) {
++          return pipeline;
++        }
++      }
++    }
++    ALOGW("Preferred CRTC %d is not available for connector %s",
++          preferred->GetId(), connector.GetName().c_str());
++  }
++
+   /* Try to use current setup first */
+   auto *encoder = dev.FindEncoderById(connector.GetCurrentEncoderId());
+ 
+diff --git a/drm/DrmDisplayPipeline.h b/drm/DrmDisplayPipeline.h
+index 00da5d6..acae969 100644
+--- a/drm/DrmDisplayPipeline.h
++++ b/drm/DrmDisplayPipeline.h
+@@ -64,7 +64,7 @@ class PipelineBindable {
+   }
+ 
+  private:
+-  const DrmDisplayPipeline *bound_pipeline_;
++  const DrmDisplayPipeline *bound_pipeline_ = nullptr;
+   std::weak_ptr<BindingOwner<O>> owner_object_;
+ };
+ 
+diff --git a/drm/DrmHwc.cpp b/drm/DrmHwc.cpp
+index c954e28..093aeb2 100644
+--- a/drm/DrmHwc.cpp
++++ b/drm/DrmHwc.cpp
+@@ -23,6 +23,7 @@
+ #include <utility>
+ 
+ #include "drm/DrmConnector.h"
++#include "drm/DrmCrtc.h"
+ #include "drm/DrmDisplayPipeline.h"
+ #include "hwc/HwcDisplay.h"
+ #include "stats/Stats.h"
+@@ -107,6 +108,29 @@ void DrmHwc::FinalizeDisplayBinding() {
+     displays_.erase(handle);
+   }
+   displays_for_removal_list_.clear();
++
++  UpdateLinearScanoutHint();
++}
++
++/* Buffers are allocated before it is known which display shows them. While a
++ * display that only scans out linear buffers is connected (on Meson G12: the
++ * VIU2 CRTC), ask the allocator for linear composer buffers, so that display
++ * keeps its overlay planes instead of composing everything with the GPU.
++ */
++void DrmHwc::UpdateLinearScanoutHint() {
++  bool linear = false;
++  for (const auto &[_, display] : displays_) {
++    if (display && display->NeedsLinearScanout()) {
++      linear = true;
++      break;
++    }
++  }
++
++  if (!linear_scanout_hint_.has_value() || *linear_scanout_hint_ != linear) {
++    ALOGI("Composer buffers: %s", linear ? "linear only" : "any layout");
++    Properties::SetLinearScanoutHint(linear);
++    linear_scanout_hint_ = linear;
++  }
+ }
+ 
+ bool DrmHwc::BindDisplay(std::shared_ptr<DrmDisplayPipeline> pipeline) {
+@@ -164,6 +188,53 @@ bool DrmHwc::UnbindDisplay(std::shared_ptr<DrmDisplayPipeline> pipeline) {
+   return true;
+ }
+ 
++auto DrmHwc::RebindDisplay(
++    std::shared_ptr<DrmDisplayPipeline> pipeline,
++    const std::function<std::shared_ptr<DrmDisplayPipeline>()> &create)
++    -> std::shared_ptr<DrmDisplayPipeline> {
++  if (display_handles_.count(pipeline) == 0) {
++    ALOGE("%s, can't find the display, pipeline: %p", __func__, pipeline.get());
++    return {};
++  }
++  auto handle = display_handles_[pipeline];
++  display_handles_.erase(pipeline);
++
++  if (displays_.count(handle) == 0) {
++    ALOGE("%s, can't find the display, handle: %" PRIu64, __func__, handle);
++    return {};
++  }
++  auto &display = displays_[handle];
++
++  /* Turn the old CRTC off and let go of the connector and encoder, the new
++   * pipeline needs them.
++   */
++  display->ReleasePipeline();
++  pipeline.reset();
++
++  auto new_pipeline = create();
++  if (!new_pipeline) {
++    ALOGE("%s, no new pipeline for the display #%d", __func__, (int)handle);
++    display->SetPipeline({});
++    if (handle != kPrimaryDisplay) {
++      displays_for_removal_list_.emplace_back(handle);
++    }
++    return {};
++  }
++
++  ALOGI("Moving the display #%d%s to the pipeline '%s' on CRTC %d",
++        (int)handle, handle == kPrimaryDisplay ? " (Primary)" : "",
++        new_pipeline->connector->Get()->GetName().c_str(),
++        new_pipeline->crtc->Get()->GetId());
++
++  /* Same display for the client: it gets a "connected" hotplug event and
++   * reads the display's modes and capabilities again.
++   */
++  display->SetPipeline(new_pipeline);
++  display_handles_[new_pipeline] = handle;
++
++  return new_pipeline;
++}
++
+ void DrmHwc::NotifyDisplayLinkStatus(
+     std::shared_ptr<DrmDisplayPipeline> pipeline) {
+   if (display_handles_.count(pipeline) == 0) {
+diff --git a/drm/DrmHwc.h b/drm/DrmHwc.h
+index c2db597..7471315 100644
+--- a/drm/DrmHwc.h
++++ b/drm/DrmHwc.h
+@@ -16,6 +16,8 @@
+ 
+ #pragma once
+ 
++#include <optional>
++
+ #include "compositor/DisplayInfo.h"
+ #include "drm/ResourceManager.h"
+ #include "hwc/HwcDisplay.h"
+@@ -84,6 +86,10 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
+   // PipelineToFrontendBindingInterface
+   bool BindDisplay(std::shared_ptr<DrmDisplayPipeline> pipeline) override;
+   bool UnbindDisplay(std::shared_ptr<DrmDisplayPipeline> pipeline) override;
++  auto RebindDisplay(
++      std::shared_ptr<DrmDisplayPipeline> pipeline,
++      const std::function<std::shared_ptr<DrmDisplayPipeline>()> &create)
++      -> std::shared_ptr<DrmDisplayPipeline> override;
+   void FinalizeDisplayBinding() override;
+ 
+   // Notify Display Link Status
+@@ -103,6 +109,9 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
+   }
+ 
+  private:
++  void UpdateLinearScanoutHint();
++  std::optional<bool> linear_scanout_hint_;
++
+   ResourceManager resource_manager_;
+   std::map<DisplayHandle, std::unique_ptr<HwcDisplay>> displays_;
+   std::map<std::shared_ptr<DrmDisplayPipeline>, DisplayHandle> display_handles_;
+diff --git a/drm/DrmPlane.cpp b/drm/DrmPlane.cpp
+index dc8ec8d..da66af0 100644
+--- a/drm/DrmPlane.cpp
++++ b/drm/DrmPlane.cpp
+@@ -20,6 +20,7 @@
+ #include <cerrno>
+ #include <cinttypes>
+ #include <cstdint>
++#include <cstring>
+ 
+ #include "bufferinfo/BufferInfoGetter.h"
+ #include "drm/DrmColorOp.h"
+@@ -264,10 +265,68 @@ int DrmPlane::Init() {
+   GetPlaneProperty("FB_DAMAGE_CLIPS", fb_damage_clips_property_,
+                    Presence::kOptional);
+ 
++  if (GetPlaneProperty("IN_FORMATS", in_formats_property_,
++                       Presence::kOptional)) {
++    ParseInFormats();
++  }
++
+   return 0;
+ }
+ // NOLINTEND(readability-function-cognitive-complexity)
+ 
++// IN_FORMATS is a drm_format_modifier_blob: a format list and a modifier
++// list, where each modifier has a bit mask of the formats it applies to.
++void DrmPlane::ParseInFormats() {
++  std::vector<uint8_t> blob;
++  if (!in_formats_property_.IsBlob() ||
++      !in_formats_property_.GetBlobData(blob)) {
++    return;
++  }
++
++  drm_format_modifier_blob header{};
++  if (blob.size() < sizeof(header)) {
++    return;
++  }
++  memcpy(&header, blob.data(), sizeof(header));
++
++  const uint64_t formats_end = uint64_t{header.formats_offset} +
++                               uint64_t{header.count_formats} *
++                                   sizeof(uint32_t);
++  const uint64_t modifiers_end = uint64_t{header.modifiers_offset} +
++                                 uint64_t{header.count_modifiers} *
++                                     sizeof(drm_format_modifier);
++  if (formats_end > blob.size() || modifiers_end > blob.size()) {
++    ALOGW("Plane %d: malformed IN_FORMATS blob, ignoring it", GetId());
++    return;
++  }
++
++  std::vector<uint32_t> blob_formats(header.count_formats);
++  if (!blob_formats.empty()) {
++    memcpy(blob_formats.data(), blob.data() + header.formats_offset,
++           blob_formats.size() * sizeof(uint32_t));
++  }
++
++  constexpr uint32_t kFormatsPerMask = 64;
++  for (uint32_t i = 0; i < header.count_modifiers; i++) {
++    drm_format_modifier mod{};
++    memcpy(&mod,
++           blob.data() + header.modifiers_offset + i * sizeof(mod),
++           sizeof(mod));
++    if (IsLinearModifier(mod.modifier)) {
++      continue;
++    }
++    for (uint32_t bit = 0; bit < kFormatsPerMask; bit++) {
++      const uint64_t index = uint64_t{mod.offset} + bit;
++      if ((mod.formats & (1ULL << bit)) == 0 || index >= blob_formats.size()) {
++        continue;
++      }
++      format_modifiers_[blob_formats[index]].push_back(mod.modifier);
++    }
++  }
++
++  has_in_formats_ = true;
++}
++
+ bool DrmPlane::IsCrtcSupported(const DrmCrtc &crtc) const {
+   auto crtc_prop_optval = crtc_property_.GetValue();
+   auto crtc_prop_val = crtc_prop_optval ? *crtc_prop_optval : 0;
+@@ -341,9 +400,43 @@ bool DrmPlane::IsValidForLayer(const LayerData *layer) {
+     return false;
+   }
+ 
++  if (!IsBufferSupported(format, layer->bi->modifiers[0])) {
++    ALOGV("Plane %d does not support modifier 0x%" PRIx64
++          " with %c%c%c%c format",
++          GetId(), layer->bi->modifiers[0], format, format >> 8, format >> 16,
++          format >> 24);
++    return false;
++  }
++
+   return true;
+ }
+ 
++bool DrmPlane::IsLinearModifier(uint64_t modifier) {
++  return modifier == DRM_FORMAT_MOD_LINEAR ||
++         modifier == DRM_FORMAT_MOD_INVALID;
++}
++
++bool DrmPlane::IsBufferSupported(uint32_t format, uint64_t modifier) const {
++  if (!IsFormatSupported(format)) {
++    return false;
++  }
++
++  // Every plane takes linear buffers. Without IN_FORMATS the plane does not
++  // say which layouts it takes, so the atomic test decides, as before.
++  if (IsLinearModifier(modifier) || !has_in_formats_) {
++    return true;
++  }
++
++  auto it = format_modifiers_.find(format);
++  return it != format_modifiers_.end() &&
++         std::find(it->second.begin(), it->second.end(), modifier) !=
++             it->second.end();
++}
++
++bool DrmPlane::SupportsNonLinearModifiers() const {
++  return !format_modifiers_.empty();
++}
++
+ bool DrmPlane::IsFormatSupported(uint32_t format) const {
+   return std::find(std::begin(formats_), std::end(formats_), format) !=
+          std::end(formats_);
+diff --git a/drm/DrmPlane.h b/drm/DrmPlane.h
+index 083d113..9c4e003 100644
+--- a/drm/DrmPlane.h
++++ b/drm/DrmPlane.h
+@@ -19,6 +19,7 @@
+ #include <xf86drmMode.h>
+ 
+ #include <cstdint>
++#include <map>
+ #include <vector>
+ 
+ #include "compositor/LayerData.h"
+@@ -72,6 +73,14 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
+   }
+ 
+   bool IsFormatSupported(uint32_t format) const;
++
++  // Linear, or not stated by the buffer (DRM_FORMAT_MOD_INVALID).
++  static bool IsLinearModifier(uint64_t modifier);
++  // Whether this plane can scan out |format| in the |modifier| layout. Planes
++  // without an IN_FORMATS property are only checked for the format.
++  bool IsBufferSupported(uint32_t format, uint64_t modifier) const;
++  // Whether any format can be scanned out in a compressed or tiled layout.
++  bool SupportsNonLinearModifiers() const;
+   bool HasNonRgbFormat() const;
+ 
+   auto AtomicSetState(drmModeAtomicReq &pset, LayerData &layer, uint32_t zpos,
+@@ -109,12 +118,16 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
+   enum class Presence { kOptional, kMandatory };
+ 
+   auto Init() -> int;
++  void ParseInFormats();
+   auto GetPlaneProperty(const char *prop_name, DrmProperty &property,
+                         Presence presence = Presence::kMandatory) -> bool;
+ 
+   uint32_t type_{};
+ 
+   std::vector<uint32_t> formats_;
++  // From IN_FORMATS: the non-linear modifiers each format can be used with.
++  std::map<uint32_t, std::vector<uint64_t>> format_modifiers_;
++  bool has_in_formats_ = false;
+ 
+   DrmProperty crtc_property_;
+   DrmProperty fb_property_;
+@@ -135,6 +148,7 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
+   DrmProperty color_range_property_;
+   DrmProperty size_hints_property_;
+   DrmProperty fb_damage_clips_property_;
++  DrmProperty in_formats_property_;
+   DrmProperty color_pipeline_property_;
+ 
+   std::map<BufferBlendMode, uint64_t> blending_enum_map_;
+diff --git a/drm/ResourceManager.cpp b/drm/ResourceManager.cpp
+index defec12..fad9c38 100644
+--- a/drm/ResourceManager.cpp
++++ b/drm/ResourceManager.cpp
+@@ -25,6 +25,7 @@
+ #include "backend/BackendManager.h"
+ #include "bufferinfo/BufferInfoGetter.h"
+ #include "drm/DrmConnector.h"
++#include "drm/DrmCrtc.h"
+ #include "drm/DrmDevice.h"
+ #include "drm/DrmDisplayPipeline.h"
+ #include "drm/UEventListener.h"
+@@ -51,6 +52,7 @@ void ResourceManager::Init() {
+ 
+   color_pipeline_enabled_ = Properties::UseColorPipeline();
+   force_p3_support_ = Properties::ForceP3Support();
++  external_on_first_crtc_ = Properties::ExternalDisplayOnFirstCrtc();
+ 
+   // Could be a valid path or it can have at the end of it the wildcard %
+   // which means that it will try open all devices until an error is met.
+@@ -89,6 +91,7 @@ void ResourceManager::Init() {
+   displays_.insert(display_names.begin(), display_names.end());
+ 
+   scale_with_gpu_ = Properties::ScaleWithGpu();
++  scale_rgb_with_gpu_ = Properties::ScaleRgbWithGpu();
+   ctm_handling_ = Properties::GetCtmHandling();
+ 
+   if (BufferInfoGetter::GetInstance() == nullptr) {
+@@ -144,36 +147,134 @@ auto ResourceManager::GetTimeMonotonicNs() -> int64_t {
+   return (int64_t(ts.tv_sec) * kNsInSec) + int64_t(ts.tv_nsec);
+ }
+ 
++/* With vendor.hwc.drm.external_on_first_crtc, a connected external display gets
++ * the first CRTC, which has the most features on Meson G12, and the internal
++ * display gets another one. A connector that can't reach its CRTC gets no
++ * preference.
++ */
++void ResourceManager::AssignPreferredCrtcs() {
++  for (auto &drm : drms_) {
++    for (const auto &conn : drm->GetConnectors()) {
++      conn->SetPreferredCrtc(nullptr);
++    }
++
++    const auto &crtcs = drm->GetCrtcs();
++    if (!external_on_first_crtc_ || crtcs.size() < 2) {
++      continue;
++    }
++
++    auto *first = crtcs[0].get();
++
++    DrmConnector *external = nullptr;
++    for (const auto &conn : drm->GetConnectors()) {
++      if (conn->IsExternal() && conn->IsConnected() &&
++          conn->CanUseCrtc(*first)) {
++        external = conn.get();
++        break;
++      }
++    }
++
++    for (const auto &conn : drm->GetConnectors()) {
++      if (!conn->IsInternal()) {
++        continue;
++      }
++
++      if (external == nullptr) {
++        if (conn->CanUseCrtc(*first)) {
++          conn->SetPreferredCrtc(first);
++        }
++        continue;
++      }
++
++      for (const auto &crtc : crtcs) {
++        if (crtc.get() != first && conn->CanUseCrtc(*crtc)) {
++          conn->SetPreferredCrtc(crtc.get());
++          break;
++        }
++      }
++
++      if (conn->GetPreferredCrtc() == nullptr) {
++        /* The internal display cannot move out of the way */
++        external = nullptr;
++        if (conn->CanUseCrtc(*first)) {
++          conn->SetPreferredCrtc(first);
++        }
++      }
++    }
++
++    if (external != nullptr) {
++      external->SetPreferredCrtc(first);
++    }
++  }
++}
++
+ void ResourceManager::UpdateFrontendDisplays() {
+   auto ordered_connectors = GetOrderedConnectors();
+ 
+   for (auto *conn : ordered_connectors) {
+     conn->UpdateModes();
++  }
++
++  /* Detach first: an unplugged display frees its CRTC for the others. */
++  for (auto *conn : ordered_connectors) {
++    auto it = attached_pipelines_.find(conn);
++    if (it != attached_pipelines_.end() && !conn->IsConnected()) {
++      ALOGI("Detaching connector %s", conn->GetName().c_str());
++      frontend_interface_->UnbindDisplay(it->second);
++      attached_pipelines_.erase(it);
++    }
++  }
++
++  AssignPreferredCrtcs();
++
++  /* Move the displays that stay but are not on their preferred CRTC. */
++  for (auto *conn : ordered_connectors) {
++    auto it = attached_pipelines_.find(conn);
++    auto *preferred = conn->GetPreferredCrtc();
++    if (it == attached_pipelines_.end() || preferred == nullptr ||
++        it->second->crtc->Get() == preferred ||
++        preferred->GetPipeline() != nullptr) {
++      continue;
++    }
++
++    ALOGI("Moving connector %s from CRTC %d to CRTC %d",
++          conn->GetName().c_str(), it->second->crtc->Get()->GetId(),
++          preferred->GetId());
++
++    auto old_pipeline = std::move(it->second);
++    attached_pipelines_.erase(it);
++    auto pipeline = frontend_interface_->RebindDisplay(
++        std::move(old_pipeline), [conn] {
++          return std::shared_ptr<DrmDisplayPipeline>(
++              BackendManager::GetInstance().CreatePipelineForConnector(*conn));
++        });
++    ALOGE_IF(pipeline == nullptr, "Failed to move connector %s",
++             conn->GetName().c_str());
++    if (pipeline) {
++      attached_pipelines_[conn] = std::move(pipeline);
++    }
++  }
++
++  for (auto *conn : ordered_connectors) {
+     auto connected = conn->IsConnected();
+     auto attached = attached_pipelines_.count(conn) != 0;
+ 
+-    if (connected != attached) {
+-      ALOGI("%s connector %s", connected ? "Attaching" : "Detaching",
+-            conn->GetName().c_str());
+-
+-      if (connected) {
+-        std::shared_ptr<DrmDisplayPipeline>
+-            pipeline = BackendManager::GetInstance().CreatePipelineForConnector(
+-                *conn);
+-        ALOGE_IF(pipeline == nullptr,
+-                 "Failed to create pipeline for connector %s",
+-                 conn->GetName().c_str());
+-        if (pipeline) {
+-          frontend_interface_->BindDisplay(pipeline);
+-          attached_pipelines_[conn] = std::move(pipeline);
+-        }
+-      } else {
+-        auto &pipeline = attached_pipelines_[conn];
+-        frontend_interface_->UnbindDisplay(pipeline);
+-        attached_pipelines_.erase(conn);
++    if (connected && !attached) {
++      ALOGI("Attaching connector %s", conn->GetName().c_str());
++
++      std::shared_ptr<DrmDisplayPipeline>
++          pipeline = BackendManager::GetInstance().CreatePipelineForConnector(
++              *conn);
++      ALOGE_IF(pipeline == nullptr,
++               "Failed to create pipeline for connector %s",
++               conn->GetName().c_str());
++      if (pipeline) {
++        frontend_interface_->BindDisplay(pipeline);
++        attached_pipelines_[conn] = std::move(pipeline);
++        attached = true;
+       }
+     }
+-    if (connected) {
++    if (connected && attached) {
+       if (!conn->IsLinkStatusGood())
+         frontend_interface_->NotifyDisplayLinkStatus(attached_pipelines_[conn]);
+ 
+diff --git a/drm/ResourceManager.h b/drm/ResourceManager.h
+index 03b10d8..bac473d 100644
+--- a/drm/ResourceManager.h
++++ b/drm/ResourceManager.h
+@@ -17,6 +17,7 @@
+ #pragma once
+ 
+ #include <cstring>
++#include <functional>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+@@ -36,6 +37,16 @@ class PipelineToFrontendBindingInterface {
+   virtual ~PipelineToFrontendBindingInterface() = default;
+   virtual bool BindDisplay(std::shared_ptr<DrmDisplayPipeline>) = 0;
+   virtual bool UnbindDisplay(std::shared_ptr<DrmDisplayPipeline>) = 0;
++  /* Gives the display of |pipeline| a new pipeline for the same connector
++   * and keeps the display (and its handle). |pipeline| must be the last
++   * reference the caller has: |create| runs once the old pipeline has let go
++   * of the connector, encoder and CRTC. Returns the new pipeline, or nullptr
++   * if none could be made (the display is then unbound).
++   */
++  virtual auto RebindDisplay(
++      std::shared_ptr<DrmDisplayPipeline> pipeline,
++      const std::function<std::shared_ptr<DrmDisplayPipeline>()> &create)
++      -> std::shared_ptr<DrmDisplayPipeline> = 0;
+   virtual void FinalizeDisplayBinding() = 0;
+   virtual void NotifyDisplayLinkStatus(
+       std::shared_ptr<DrmDisplayPipeline> pipeline) = 0;
+@@ -57,6 +68,10 @@ class ResourceManager {
+ 
+   void DeInit();
+ 
++  bool ForcedRgbScalingWithGpu() const {
++    return scale_rgb_with_gpu_;
++  }
++
+   bool ForcedScalingWithGpu() const {
+     return scale_with_gpu_;
+   }
+@@ -78,13 +93,14 @@ class ResourceManager {
+ 
+   auto GetVirtualDisplayPipeline() -> std::shared_ptr<DrmDisplayPipeline>;
+   auto GetWritebackConnectorsCount() -> uint32_t;
+-  auto GetInternalDisplayNames() -> const std::set<std::string>&;
++  auto GetInternalDisplayNames() -> const std::set<std::string> &;
+ 
+   static auto GetTimeMonotonicNs() -> int64_t;
+ 
+  private:
+   auto GetOrderedConnectors() -> std::vector<DrmConnector *>;
+   void UpdateFrontendDisplays();
++  void AssignPreferredCrtcs();
+   void DetachStalePipelines(
+       const std::vector<std::unique_ptr<DrmConnector>> &stale_connectors);
+   void DetachAllFrontendDisplays();
+@@ -94,9 +110,11 @@ class ResourceManager {
+ 
+   // Android properties:
+   bool scale_with_gpu_{};
++  bool scale_rgb_with_gpu_{};
+   CtmHandling ctm_handling_{};
+   bool color_pipeline_enabled_{};
+   bool force_p3_support_{};
++  bool external_on_first_crtc_{};
+ 
+   std::shared_ptr<UEventListener> uevent_listener_;
+ 
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index 7f3b7ee..f2e6676 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "HwcDisplay.h"
+ 
++#include <algorithm>
+ #include <cinttypes>
+ #include <cstdint>
+ #include <sstream>
+@@ -39,6 +40,7 @@
+ #include "drm/DrmDisplayPipeline.h"
+ #include "drm/DrmFbImporter.h"
+ #include "drm/DrmHwc.h"
++#include "drm/DrmPlane.h"
+ #include "drm/VSyncWorker.h"
+ #include "hwc/HwcLayer.h"
+ #include "stats/DisplayConfigurationResultReporter.h"
+@@ -666,6 +668,11 @@ void HwcDisplay::SetPipeline(std::shared_ptr<DrmDisplayPipeline> pipeline) {
+   }
+ }
+ 
++void HwcDisplay::ReleasePipeline() {
++  Deinit();
++  pipeline_.reset();
++}
++
+ void HwcDisplay::Deinit() {
+   if (pipeline_ != nullptr) {
+     AtomicCommitArgs a_args{};
+@@ -1263,6 +1270,34 @@ std::shared_ptr<BindingOwner<DrmPlane>> HwcDisplay::GetCursorPlane() const {
+   return pipeline_->GetUsablePlanes().second;
+ }
+ 
++bool HwcDisplay::CanScanOut(const LayerData &layer) const {
++  // Linear buffers go through the usual format checks and the atomic test.
++  if (!pipeline_ || !layer.bi ||
++      DrmPlane::IsLinearModifier(layer.bi->modifiers[0])) {
++    return true;
++  }
++
++  auto [planes, cursor] = pipeline_->GetUsablePlanes();
++  if (cursor) {
++    planes.emplace_back(cursor);
++  }
++  return std::any_of(planes.begin(), planes.end(), [&layer](const auto &p) {
++    return p && p->Get()->IsBufferSupported(layer.bi->format,
++                                            layer.bi->modifiers[0]);
++  });
++}
++
++bool HwcDisplay::NeedsLinearScanout() const {
++  if (!pipeline_ || is_virtual_) {
++    return false;
++  }
++
++  auto [planes, cursor] = pipeline_->GetUsablePlanes();
++  return std::none_of(planes.begin(), planes.end(), [](const auto &p) {
++    return p && p->Get()->SupportsNonLinearModifiers();
++  });
++}
++
+ bool HwcDisplay::CtmByGpu() const {
+   if (color_transform_is_identity_)
+     return false;
+@@ -1279,6 +1314,10 @@ bool HwcDisplay::CtmByGpu() const {
+   return true;
+ }
+ 
++bool HwcDisplay::ForcedRgbScalingWithGpu() const {
++  return hwc_->GetResMan().ForcedRgbScalingWithGpu();
++}
++
+ bool HwcDisplay::ForcedScalingWithGpu() const {
+   return hwc_->GetResMan().ForcedScalingWithGpu();
+ }
+diff --git a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+index efbeb49..c84dbc5 100644
+--- a/hwc/HwcDisplay.h
++++ b/hwc/HwcDisplay.h
+@@ -98,6 +98,10 @@ class HwcDisplay : public ICompositorDisplay {
+ 
+   /* SetPipeline should be carefully used only by DrmHwcTwo hotplug handlers */
+   void SetPipeline(std::shared_ptr<DrmDisplayPipeline> pipeline);
++  /* Turns the display off and drops its pipeline without telling the client:
++   * for DrmHwc::RebindDisplay, which sets the next pipeline right after.
++   */
++  void ReleasePipeline();
+ 
+   bool TestComposition(
+       CompositionPlanner::ValidatedComposition &composition) const override;
+@@ -232,10 +236,16 @@ class HwcDisplay : public ICompositorDisplay {
+ 
+   size_t GetNumAvailablePlanes() const override;
+   std::shared_ptr<BindingOwner<DrmPlane>> GetCursorPlane() const override;
++  bool CanScanOut(const LayerData &layer) const override;
++
++  // True for a connected physical display none of whose planes can scan out
++  // a compressed (non-linear) buffer.
++  bool NeedsLinearScanout() const;
+ 
+   bool CtmByGpu() const override;
+ 
+   bool ForcedScalingWithGpu() const override;
++  bool ForcedRgbScalingWithGpu() const override;
+ 
+   const std::map<CompositionAttributes, CompositionStats> &comp_stats() const {
+     return comp_stats_;
+diff --git a/hwc/HwcLayer.cpp b/hwc/HwcLayer.cpp
+index ed4a076..7c9b32f 100644
+--- a/hwc/HwcLayer.cpp
++++ b/hwc/HwcLayer.cpp
+@@ -111,7 +111,9 @@ bool HwcLayer::IsLayerUsableAsDevice() const {
+   if (!has_buffer_set_) {
+     return false;
+   }
+-  return layer_data_.fb != nullptr;
++  // A buffer layout (modifier) that no plane of this display scans out has
++  // to be composed by the GPU; don't spend atomic tests on it.
++  return layer_data_.fb != nullptr && parent_->CanScanOut(layer_data_);
+ }
+ 
+ uint32_t HwcLayer::GetPixOps() const {
+diff --git a/utils/properties.cpp b/utils/properties.cpp
+index f8063a9..f90430c 100644
+--- a/utils/properties.cpp
++++ b/utils/properties.cpp
+@@ -120,6 +120,10 @@ auto Properties::UseOverlayPlanes() -> bool {
+   return (property_get_bool("ro.vendor.hwc.use_overlay_planes", 1) != 0);
+ }
+ 
++auto Properties::ScaleRgbWithGpu() -> bool {
++  return (property_get_bool("vendor.hwc.drm.scale_rgb_with_gpu", 0) != 0);
++}
++
+ auto Properties::ScaleWithGpu() -> bool {
+   return (property_get_bool("vendor.hwc.drm.scale_with_gpu", 0) != 0);
+ }
+@@ -150,6 +154,10 @@ auto Properties::GetCtmHandling() -> CtmHandling {
+   return CtmHandling::kDrmOrGpu;
+ }
+ 
++auto Properties::ExternalDisplayOnFirstCrtc() -> bool {
++  return (property_get_bool("vendor.hwc.drm.external_on_first_crtc", 0) != 0);
++}
++
+ auto Properties::GetBackendOverride() -> std::string {
+   char backend_override[PROPERTY_VALUE_MAX];
+   property_get("vendor.hwc.backend_override", backend_override, "");
+@@ -168,4 +176,15 @@ auto Properties::DropDrmMasterAfterInit() -> bool {
+   return (property_get_bool("ro.vendor.hwc.drop_drm_master", 0) != 0);
+ }
+ 
++void Properties::SetLinearScanoutHint(bool linear) {
++#ifdef ANDROID
++  if (!android::base::SetProperty("vendor.gralloc.linear_scanout",
++                                  linear ? "1" : "0")) {
++    ALOGW("Failed to set vendor.gralloc.linear_scanout");
++  }
++#else
++  (void)linear;
++#endif
++}
++
+ }  // namespace android::drm_hwcomposer
+diff --git a/utils/properties.h b/utils/properties.h
+index 1c9b182..f5c1764 100644
+--- a/utils/properties.h
++++ b/utils/properties.h
+@@ -32,6 +32,7 @@ class Properties {
+   static auto InternalDisplayNames() -> std::string;
+   static auto UseOverlayPlanes() -> bool;
+   static auto ScaleWithGpu() -> bool;
++  static auto ScaleRgbWithGpu() -> bool;
+   static auto EnableVirtualDisplay() -> bool;
+   static auto GetCtmHandling() -> CtmHandling;
+   static auto GetBackendOverride() -> std::string;
+@@ -40,6 +41,12 @@ class Properties {
+   static auto DropDrmMasterAfterInit() -> bool;
+   static auto ForcedHolePunchingEnabled() -> bool;
+   static auto ForceP3Support() -> bool;
++  // An external display takes the first CRTC while it is connected and the
++  // internal display moves to another one (vendor.hwc.drm.external_on_first_crtc).
++  static auto ExternalDisplayOnFirstCrtc() -> bool;
++  // Tells the allocator (vendor.gralloc.linear_scanout) whether buffers a
++  // display may scan out have to be linear.
++  static void SetLinearScanoutHint(bool linear);
+ };
+ 
+ }  // namespace android::drm_hwcomposer

@@ -1,0 +1,19 @@
+# Project: packages/modules/Bluetooth
+# Group: fix
+# Label: BLUETOOTH_CONNECT privileged permission for the Bluetooth APEX (losrock; USB dongles)
+# Source: losrock patches (Miyoo Flip), trimmed to the parts that fit the Max 3 Pro
+# Files:
+#   apex/permissions/com.android.bluetooth.xml
+#
+diff --git a/apex/permissions/com.android.bluetooth.xml b/apex/permissions/com.android.bluetooth.xml
+index ab34383..0242388 100644
+--- a/apex/permissions/com.android.bluetooth.xml
++++ b/apex/permissions/com.android.bluetooth.xml
+@@ -17,6 +17,7 @@
+ 
+ <permissions>
+     <privapp-permissions package="com.android.bluetooth">
++        <permission name="android.permission.BLUETOOTH_CONNECT" />
+         <permission name="android.permission.BLUETOOTH_PRIVILEGED" />
+         <permission name="android.permission.CALL_PRIVILEGED" />
+         <permission name="android.permission.CONNECTIVITY_INTERNAL" />

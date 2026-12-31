@@ -1,0 +1,57 @@
+# Project: frameworks/base
+# Group: perf
+# Label: Boot: system_server no longer waits for SurfaceFlinger while it configures displays (GammaOS; ~6.5 s on RK3568)
+# Source: losrock patches (Miyoo Flip), trimmed to the parts that fit the Max 3 Pro (rebased onto los17)
+# Files:
+#   services/core/java/com/android/server/display/LocalDisplayAdapter.java
+#
+diff --git a/services/core/java/com/android/server/display/LocalDisplayAdapter.java b/services/core/java/com/android/server/display/LocalDisplayAdapter.java
+index ae8e014..b6a1a06 100644
+--- a/services/core/java/com/android/server/display/LocalDisplayAdapter.java
++++ b/services/core/java/com/android/server/display/LocalDisplayAdapter.java
+@@ -96,7 +96,17 @@ final class LocalDisplayAdapter extends DisplayAdapter {
+ 
+     private final SurfaceControlProxy mSurfaceControlProxy;
+ 
+-    private final boolean mIsBootDisplayModeSupported;
++    // losrock (from GammaOS): looked up lazily. Asking SurfaceFlinger in the constructor blocks
++    // on SF's main thread while it is still configuring displays at boot (measured ~6.5s on a
++    // Rockchip RK3568); the value is only needed once a boot display mode is set or changed.
++    private Boolean mIsBootDisplayModeSupported;
++
++    private boolean isBootDisplayModeSupported() {
++        if (mIsBootDisplayModeSupported == null) {
++            mIsBootDisplayModeSupported = mSurfaceControlProxy.getBootDisplayModeSupport();
++        }
++        return mIsBootDisplayModeSupported;
++    }
+ 
+     private final DisplayNotificationManager mDisplayNotificationManager;
+ 
+@@ -127,7 +137,6 @@ final class LocalDisplayAdapter extends DisplayAdapter {
+         mDisplayNotificationManager = displayNotificationManager;
+         mInjector = injector;
+         mSurfaceControlProxy = mInjector.getSurfaceControlProxy();
+-        mIsBootDisplayModeSupported = mSurfaceControlProxy.getBootDisplayModeSupport();
+         mStableEdidsFlag = stableEdidsFlag;
+         mModeRequestManager = modeRequestManager;
+     }
+@@ -433,7 +442,8 @@ final class LocalDisplayAdapter extends DisplayAdapter {
+ 
+                 if (preferredRecord != null) {
+                     int preferredModeId = preferredRecord.mMode.getModeId();
+-                    if (mIsBootDisplayModeSupported && mSystemPreferredModeId != preferredModeId) {
++                    if (mSystemPreferredModeId != preferredModeId
++                            && isBootDisplayModeSupported()) {
+                         mSystemPreferredModeId = preferredModeId;
+                         preferredModeChanged = true;
+                     }
+@@ -1169,7 +1179,7 @@ final class LocalDisplayAdapter extends DisplayAdapter {
+             }
+             updateDeviceInfoLocked();
+ 
+-            if (mIsBootDisplayModeSupported) {
++            if (isBootDisplayModeSupported()) {
+                 updateBootDisplayMode();
+             }
+             return true;

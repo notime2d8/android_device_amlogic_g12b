@@ -1,0 +1,515 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] drm: meson: dw-hdmi: hotplug, CEC, audio and colour format
+
+- Set the HDMI extcon from the real hotplug state. It said "connected" from boot, so the
+  speakers stayed silent.
+- Keep the jack state while video is off. The false unplug event aborted suspend.
+- Update the CEC address whenever the EDID is read, not only on hotplug.
+- Mark compressed audio (AC-3, E-AC-3, DTS) as non-linear PCM. It played as noise or was
+  muted. TrueHD and DTS-HD are not supported.
+- Add drm_connector.preferred_color_format. Bus-format negotiation tries that encoding first
+  and falls back to the normal order. meson_drm.hdmi_color_format (auto, yuv444, yuv422,
+  yuv420) sets it at once; meson_drm.hdmi_output_format shows the format in use.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi-i2s-audio.c b/drivers/gpu/drm/bridge/synopsys/dw-hdmi-i2s-audio.c
+index 2c903c9fe..473171b30 100644
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi-i2s-audio.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi-i2s-audio.c
+@@ -42,6 +42,7 @@ static int dw_hdmi_i2s_hw_params(struct device *dev, void *data,
+ 	struct dw_hdmi *hdmi = audio->hdmi;
+ 	u8 conf0 = 0;
+ 	u8 conf1 = 0;
++	u8 conf2 = 0;
+ 	u8 inputclkfs = 0;
+ 
+ 	/* it cares I2S only */
+@@ -101,6 +102,14 @@ static int dw_hdmi_i2s_hw_params(struct device *dev, void *data,
+ 		return -EINVAL;
+ 	}
+ 
++	/*
++	 * AC-3, E-AC-3 and DTS arrive as IEC 61937 bursts, flagged non-audio
++	 * in the channel status. Mark them non-linear PCM, or the sink plays
++	 * noise or mutes.
++	 */
++	if (hparms->iec.status[0] & IEC958_AES0_NONAUDIO)
++		conf2 |= HDMI_AUD_CONF2_NLPCM;
++
+ 	dw_hdmi_set_sample_rate(hdmi, hparms->sample_rate);
+ 	dw_hdmi_set_channel_status(hdmi, hparms->iec.status);
+ 	dw_hdmi_set_channel_count(hdmi, hparms->channels);
+@@ -109,6 +118,7 @@ static int dw_hdmi_i2s_hw_params(struct device *dev, void *data,
+ 	hdmi_write(audio, inputclkfs, HDMI_AUD_INPUTCLKFS);
+ 	hdmi_write(audio, conf0, HDMI_AUD_CONF0);
+ 	hdmi_write(audio, conf1, HDMI_AUD_CONF1);
++	hdmi_write(audio, conf2, HDMI_AUD_CONF2);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+index 0a09d707e..a729d9fa0 100644
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.c
+@@ -2917,7 +2917,15 @@ static enum drm_connector_status dw_hdmi_detect(struct dw_hdmi *hdmi)
+ 	enum drm_connector_status result;
+ 
+ 	result = hdmi->phy.ops->read_hpd(hdmi, hdmi->phy.data);
++	mutex_lock(&hdmi->mutex);
++	/* Jack state describes the cable, not whether the video pipeline is on.
++	 * Keep it asserted across modesets/suspend; a real HPD disconnect must
++	 * still notify the codec even when the bridge was already disabled.
++	 */
++	if (result == connector_status_disconnected)
++		handle_plugged_change(hdmi, false);
+ 	hdmi->last_connector_result = result;
++	mutex_unlock(&hdmi->mutex);
+ 
+ 	return result;
+ }
+@@ -3610,7 +3618,6 @@ static void dw_hdmi_bridge_atomic_disable(struct drm_bridge *bridge,
+ 	hdmi->curr_conn = NULL;
+ 	dw_hdmi_update_power(hdmi);
+ 	dw_hdmi_update_phy_mask(hdmi);
+-	handle_plugged_change(hdmi, false);
+ 	mutex_unlock(&hdmi->mutex);
+ }
+ 
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.h b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.h
+index bc12a324a..5d56274a8 100644
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi.h
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi.h
+@@ -936,6 +936,10 @@ enum {
+ 	HDMI_AUD_CONF1_WIDTH_16 = 0x10,
+ 	HDMI_AUD_CONF1_WIDTH_24 = 0x18,
+ 
++/* AUD_CONF2 field values */
++	HDMI_AUD_CONF2_HBR = 0x01,
++	HDMI_AUD_CONF2_NLPCM = 0x02,
++
+ /* AUD_CTS3 field values */
+ 	HDMI_AUD_CTS3_N_SHIFT_OFFSET = 5,
+ 	HDMI_AUD_CTS3_N_SHIFT_MASK = 0xe0,
+diff --git a/drivers/gpu/drm/drm_bridge.c b/drivers/gpu/drm/drm_bridge.c
+index 568a2e03e..5eb40b77b 100644
+--- a/drivers/gpu/drm/drm_bridge.c
++++ b/drivers/gpu/drm/drm_bridge.c
+@@ -881,6 +881,34 @@ void drm_atomic_bridge_chain_pre_enable(struct drm_bridge *bridge,
+ }
+ EXPORT_SYMBOL(drm_atomic_bridge_chain_pre_enable);
+ 
++/* The colour encoding (a DRM_COLOR_FORMAT_* bit) of an HDMI/DP bus format. */
++static u32 drm_bus_fmt_color_format(u32 bus_fmt)
++{
++	switch (bus_fmt) {
++	case MEDIA_BUS_FMT_RGB888_1X24:
++	case MEDIA_BUS_FMT_RGB101010_1X30:
++	case MEDIA_BUS_FMT_RGB121212_1X36:
++	case MEDIA_BUS_FMT_RGB161616_1X48:
++		return DRM_COLOR_FORMAT_RGB444;
++	case MEDIA_BUS_FMT_YUV8_1X24:
++	case MEDIA_BUS_FMT_YUV10_1X30:
++	case MEDIA_BUS_FMT_YUV12_1X36:
++	case MEDIA_BUS_FMT_YUV16_1X48:
++		return DRM_COLOR_FORMAT_YCBCR444;
++	case MEDIA_BUS_FMT_UYVY8_1X16:
++	case MEDIA_BUS_FMT_UYVY10_1X20:
++	case MEDIA_BUS_FMT_UYVY12_1X24:
++		return DRM_COLOR_FORMAT_YCBCR422;
++	case MEDIA_BUS_FMT_UYYVYY8_0_5X24:
++	case MEDIA_BUS_FMT_UYYVYY10_0_5X30:
++	case MEDIA_BUS_FMT_UYYVYY12_0_5X36:
++	case MEDIA_BUS_FMT_UYYVYY16_0_5X48:
++		return DRM_COLOR_FORMAT_YCBCR420;
++	default:
++		return 0;
++	}
++}
++
+ /**
+  * drm_atomic_bridge_chain_enable - enables all bridges in the encoder chain
+  * @bridge: bridge control structure
+@@ -1109,7 +1137,27 @@ drm_atomic_bridge_chain_select_bus_fmts(struct drm_bridge *bridge,
+ 	}
+ 
+ 	ret = -ENOTSUPP;
+-	for (i = 0; i < num_out_bus_fmts; i++) {
++
++	/*
++	 * Preferred colour encoding (connector->preferred_color_format): try
++	 * the offered formats of that encoding first, in the order offered.
++	 * If the chain accepts none, the normal loop below decides.
++	 */
++	if (conn->preferred_color_format && !conn->force_bus_format) {
++		for (i = 0; i < num_out_bus_fmts; i++) {
++			if (drm_bus_fmt_color_format(out_bus_fmts[i]) !=
++			    conn->preferred_color_format)
++				continue;
++
++			ret = select_bus_fmt_recursive(bridge, last_bridge,
++						       crtc_state, conn_state,
++						       out_bus_fmts[i]);
++			if (ret != -ENOTSUPP)
++				break;
++		}
++	}
++
++	for (i = 0; ret == -ENOTSUPP && i < num_out_bus_fmts; i++) {
+ 		/*
+ 		 * Debug/test override (per-connector "force_bus_format" debugfs):
+ 		 * pin the negotiated wire encoding to one format from the list the
+diff --git a/drivers/gpu/drm/meson/meson_dw_hdmi.c b/drivers/gpu/drm/meson/meson_dw_hdmi.c
+index 173f16160..48f571b4b 100644
+--- a/drivers/gpu/drm/meson/meson_dw_hdmi.c
++++ b/drivers/gpu/drm/meson/meson_dw_hdmi.c
+@@ -558,8 +558,20 @@ static enum drm_connector_status dw_hdmi_read_hpd(struct dw_hdmi *hdmi,
+ {
+ 	struct meson_dw_hdmi *dw_hdmi = (struct meson_dw_hdmi *)data;
+ 
+-	return !!dw_hdmi->data->top_read(dw_hdmi, HDMITX_TOP_STAT0) ?
+-		connector_status_connected : connector_status_disconnected;
++	bool connected = !!dw_hdmi->data->top_read(dw_hdmi, HDMITX_TOP_STAT0);
++
++	/*
++	 * Keep the extcon (Android's HDMI audio detection) equal to what DRM
++	 * sees.  The probe-time read can be nonzero with nothing plugged in,
++	 * which left extcon stuck at HDMI=1 and all audio routed to HDMI.
++	 * extcon_set_state_sync() only notifies on a change.
++	 */
++	if (dw_hdmi->extcon)
++		extcon_set_state_sync(dw_hdmi->extcon, EXTCON_DISP_HDMI,
++				      connected);
++
++	return connected ? connector_status_connected :
++			   connector_status_disconnected;
+ }
+ 
+ static void dw_hdmi_setup_hpd(struct dw_hdmi *hdmi,
+@@ -619,10 +631,14 @@ static irqreturn_t dw_hdmi_top_thread_irq(int irq, void *dev_id)
+ 
+ 	/* HPD Events */
+ 	if (stat & (HDMITX_TOP_INTR_HPD_RISE | HDMITX_TOP_INTR_HPD_FALL)) {
+-		bool hpd_connected = false;
+-
+-		if (stat & HDMITX_TOP_INTR_HPD_RISE)
+-			hpd_connected = true;
++		/*
++		 * RISE and FALL can both be latched (HPD glitch with no
++		 * cable). Take the real pin level, as read_hpd does, so
++		 * extcon (and Android's audio routing) never reports HDMI
++		 * as plugged while the connector is disconnected.
++		 */
++		bool hpd_connected =
++			!!dw_hdmi->data->top_read(dw_hdmi, HDMITX_TOP_STAT0);
+ 
+ 		dw_hdmi_setup_rx_sense(dw_hdmi->hdmi, hpd_connected,
+ 				       hpd_connected);
+diff --git a/drivers/gpu/drm/meson/meson_encoder_hdmi.c b/drivers/gpu/drm/meson/meson_encoder_hdmi.c
+index 181f7eca2..974c31b10 100644
+--- a/drivers/gpu/drm/meson/meson_encoder_hdmi.c
++++ b/drivers/gpu/drm/meson/meson_encoder_hdmi.c
+@@ -21,9 +21,11 @@
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_bridge.h>
+ #include <drm/drm_bridge_connector.h>
++#include <drm/drm_bridge_helper.h>
+ #include <drm/drm_device.h>
+ #include <drm/drm_edid.h>
+ #include <drm/drm_modeset_helper_vtables.h>
++#include <drm/drm_modeset_lock.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_simple_kms_helper.h>
+ 
+@@ -46,6 +48,8 @@ struct meson_encoder_hdmi {
+ 	struct drm_connector *connector;
+ 	struct meson_drm *priv;
+ 	unsigned long output_bus_fmt;
++	/* The HDMI output is running with output_bus_fmt (hdmi_output_format) */
++	bool enabled;
+ 	struct cec_notifier *cec_notifier;
+ 	/*
+ 	 * VRR-001d: drm_bridge_connector owns the connector helper vtable, and
+@@ -103,6 +107,11 @@ static int meson_encoder_hdmi_connector_get_modes(struct drm_connector *connecto
+ 		count = encoder_hdmi->orig_conn_helper->get_modes(connector);
+ 
+ 	drm_connector_set_vrr_capable_property(connector, info->has_freesync);
++	/* The bridge-connector path owns EDID parsing. Publish the address
++	 * after it refreshes display_info, including the first boot probe.
++	 */
++	cec_notifier_set_phys_addr(encoder_hdmi->cec_notifier,
++				   info->source_physical_address);
+ 
+ 	return count;
+ }
+@@ -351,6 +360,7 @@ static void meson_encoder_hdmi_atomic_enable(struct drm_bridge *bridge,
+ 	 */
+ 	if (new_bridge_state)
+ 		encoder_hdmi->output_bus_fmt = new_bridge_state->output_bus_cfg.format;
++	encoder_hdmi->enabled = true;
+ 
+ 	mode = &crtc_state->adjusted_mode;
+ 
+@@ -473,6 +483,8 @@ static void meson_encoder_hdmi_atomic_disable(struct drm_bridge *bridge,
+ 	struct meson_encoder_hdmi *encoder_hdmi = bridge_to_meson_encoder_hdmi(bridge);
+ 	struct meson_drm *priv = encoder_hdmi->priv;
+ 
++	encoder_hdmi->enabled = false;
++
+ 	writel_bits_relaxed(0x3, 0,
+ 			    priv->io_base + _REG(VPU_HDMI_SETTING));
+ 
+@@ -571,6 +583,156 @@ meson_encoder_hdmi_bus_fmt_fits_tmds(const struct drm_display_mode *mode,
+ 	       display_info->max_tmds_clock;
+ }
+ 
++/*
++ * meson_drm.hdmi_color_format: preferred HDMI encoding, "auto" (default),
++ * "yuv444", "yuv422" or "yuv420". Applied at once. The automatic choice is
++ * used when the display or the mode can't do it. RGB is not offered: the VENC
++ * produces YCbCr.
++ *
++ * meson_drm.hdmi_output_format (read-only): the bus format in use, such as
++ * "yuv422-10", or "off".
++ */
++static const char * const meson_hdmi_color_format_names[] = {
++	"auto", "yuv444", "yuv422", "yuv420",
++};
++
++static const u32 meson_hdmi_color_format_bits[] = {
++	0,
++	DRM_COLOR_FORMAT_YCBCR444,
++	DRM_COLOR_FORMAT_YCBCR422,
++	DRM_COLOR_FORMAT_YCBCR420,
++};
++
++/* Protects the two variables below */
++static DEFINE_MUTEX(meson_hdmi_color_format_lock);
++static unsigned int meson_hdmi_color_format;
++static struct meson_encoder_hdmi *meson_hdmi_color_format_encoder;
++
++/* Hand the preference to the connector and renegotiate a running output. */
++static void meson_encoder_hdmi_apply_color_format(struct meson_encoder_hdmi *encoder_hdmi,
++						  u32 color_format)
++{
++	struct drm_connector *connector = encoder_hdmi->connector;
++	struct drm_device *drm = encoder_hdmi->priv->drm;
++	struct drm_modeset_acquire_ctx ctx;
++	bool changed = false;
++	int ret;
++
++	drm_modeset_acquire_init(&ctx, 0);
++retry:
++	ret = drm_modeset_lock(&drm->mode_config.connection_mutex, &ctx);
++	if (!ret) {
++		if (connector->preferred_color_format != color_format) {
++			connector->preferred_color_format = color_format;
++			changed = true;
++		}
++		/* Without a CRTC the next modeset picks the preference up. */
++		if (changed && connector->state && connector->state->crtc)
++			ret = drm_bridge_helper_reset_crtc(&encoder_hdmi->bridge,
++							   &ctx);
++	}
++	if (ret == -EDEADLK) {
++		drm_modeset_backoff(&ctx);
++		goto retry;
++	}
++	if (ret)
++		dev_warn(encoder_hdmi->priv->dev,
++			 "HDMI colour format change failed (%d)\n", ret);
++
++	drm_modeset_drop_locks(&ctx);
++	drm_modeset_acquire_fini(&ctx);
++}
++
++static int meson_hdmi_color_format_set(const char *val,
++				       const struct kernel_param *kp)
++{
++	int idx = sysfs_match_string(meson_hdmi_color_format_names, val);
++
++	if (idx < 0)
++		return idx;
++
++	mutex_lock(&meson_hdmi_color_format_lock);
++	meson_hdmi_color_format = idx;
++	if (meson_hdmi_color_format_encoder)
++		meson_encoder_hdmi_apply_color_format(meson_hdmi_color_format_encoder,
++						      meson_hdmi_color_format_bits[idx]);
++	mutex_unlock(&meson_hdmi_color_format_lock);
++
++	return 0;
++}
++
++static int meson_hdmi_color_format_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "%s\n",
++			  meson_hdmi_color_format_names[meson_hdmi_color_format]);
++}
++
++static const struct kernel_param_ops meson_hdmi_color_format_ops = {
++	.set = meson_hdmi_color_format_set,
++	.get = meson_hdmi_color_format_get,
++};
++module_param_cb(hdmi_color_format, &meson_hdmi_color_format_ops, NULL, 0644);
++MODULE_PARM_DESC(hdmi_color_format, "HDMI: preferred colour encoding, auto, yuv444, yuv422 or yuv420; used when the display and mode support it (default: auto)");
++
++static int meson_hdmi_output_format_get(char *buf, const struct kernel_param *kp)
++{
++	static const struct {
++		u32 fmt;
++		const char *name;
++	} names[] = {
++		{ MEDIA_BUS_FMT_YUV8_1X24, "yuv444-8" },
++		{ MEDIA_BUS_FMT_YUV10_1X30, "yuv444-10" },
++		{ MEDIA_BUS_FMT_UYVY8_1X16, "yuv422-8" },
++		{ MEDIA_BUS_FMT_UYVY10_1X20, "yuv422-10" },
++		{ MEDIA_BUS_FMT_UYYVYY8_0_5X24, "yuv420-8" },
++		{ MEDIA_BUS_FMT_UYYVYY10_0_5X30, "yuv420-10" },
++	};
++	struct meson_encoder_hdmi *encoder_hdmi;
++	const char *name = "off";
++	unsigned long fmt = 0;
++	int i;
++
++	mutex_lock(&meson_hdmi_color_format_lock);
++	encoder_hdmi = meson_hdmi_color_format_encoder;
++	if (encoder_hdmi && READ_ONCE(encoder_hdmi->enabled))
++		fmt = READ_ONCE(encoder_hdmi->output_bus_fmt);
++	mutex_unlock(&meson_hdmi_color_format_lock);
++
++	if (fmt)
++		name = NULL;
++	for (i = 0; i < ARRAY_SIZE(names); i++)
++		if (names[i].fmt == fmt)
++			name = names[i].name;
++
++	if (!name)
++		return sysfs_emit(buf, "0x%04lx\n", fmt);
++
++	return sysfs_emit(buf, "%s\n", name);
++}
++
++static const struct kernel_param_ops meson_hdmi_output_format_ops = {
++	.get = meson_hdmi_output_format_get,
++};
++module_param_cb(hdmi_output_format, &meson_hdmi_output_format_ops, NULL, 0444);
++MODULE_PARM_DESC(hdmi_output_format, "HDMI: the bus format in use, or off (read-only)");
++
++/* Is output_fmt in the 4:2:2 / 4:2:0 encoding the user prefers? */
++static bool meson_encoder_hdmi_prefers_subsampled(const struct drm_connector_state *conn_state,
++						  u32 output_fmt)
++{
++	u32 preferred = conn_state->connector ?
++		conn_state->connector->preferred_color_format : 0;
++
++	switch (output_fmt) {
++	case MEDIA_BUS_FMT_UYVY8_1X16:
++		return preferred == DRM_COLOR_FORMAT_YCBCR422;
++	case MEDIA_BUS_FMT_UYYVYY8_0_5X24:
++		return preferred == DRM_COLOR_FORMAT_YCBCR420;
++	default:
++		return false;
++	}
++}
++
+ static const u32 meson_encoder_hdmi_out_bus_fmts[] = {
+ 	/*
+ 	 * DC-001: YUV10_1X30 (10-bit/DC_30bit, YUV444) is offered FIRST so dw-hdmi,
+@@ -728,7 +890,13 @@ meson_encoder_hdmi_get_inp_bus_fmts(struct drm_bridge *bridge,
+ 			meson_encoder_hdmi_bus_fmt_tmds_khz(&crtc_state->adjusted_mode,
+ 							    output_fmt) * 1000 * 10))
+ 			return NULL;
+-	} else if (ten_bit_ok) {
++	} else if (ten_bit_ok &&
++		   !meson_encoder_hdmi_prefers_subsampled(conn_state, output_fmt)) {
++		/*
++		 * Refuse 8-bit so that 10-bit 4:4:4 wins, except in the
++		 * encoding the user chose: its 10-bit variant is offered
++		 * first.
++		 */
+ 		return NULL;
+ 	}
+ 
+@@ -943,28 +1111,11 @@ static void meson_encoder_hdmi_hpd_notify(struct drm_bridge *bridge,
+ 	if (!encoder_hdmi->cec_notifier)
+ 		return;
+ 
+-	if (status == connector_status_connected) {
+-		const struct drm_edid *drm_edid;
+-		const struct edid *edid;
+-
+-		drm_edid = drm_bridge_edid_read(encoder_hdmi->next_bridge,
+-						encoder_hdmi->connector);
+-		if (!drm_edid)
+-			return;
+-
+-		/*
+-		 * FIXME: The CEC physical address should be set using
+-		 * cec_notifier_set_phys_addr(encoder_hdmi->cec_notifier,
+-		 * connector->display_info.source_physical_address) from a path
+-		 * that has read the EDID and called
+-		 * drm_edid_connector_update().
+-		 */
+-		edid = drm_edid_raw(drm_edid);
+-
+-		cec_notifier_set_phys_addr_from_edid(encoder_hdmi->cec_notifier, edid);
+-
+-		drm_edid_free(drm_edid);
+-	} else
++	/* HPD runs before the modes/EDID refresh, under the bridge HPD lock.
++	 * Do not issue a second DDC transaction here. The get_modes wrapper
++	 * publishes the connected address once the connector data is current.
++	 */
++	if (status != connector_status_connected)
+ 		cec_notifier_phys_addr_invalidate(encoder_hdmi->cec_notifier);
+ }
+ 
+@@ -1169,6 +1320,13 @@ int meson_encoder_hdmi_probe(struct meson_drm *priv)
+ 
+ 	priv->encoders[MESON_ENC_HDMI] = meson_encoder_hdmi;
+ 
++	/* hdmi_color_format, possibly set on the kernel command line */
++	mutex_lock(&meson_hdmi_color_format_lock);
++	meson_encoder_hdmi->connector->preferred_color_format =
++		meson_hdmi_color_format_bits[meson_hdmi_color_format];
++	meson_hdmi_color_format_encoder = meson_encoder_hdmi;
++	mutex_unlock(&meson_hdmi_color_format_lock);
++
+ 	dev_dbg(priv->dev, "HDMI encoder initialized\n");
+ 
+ 	return 0;
+@@ -1202,6 +1360,12 @@ void meson_encoder_hdmi_remove(struct meson_drm *priv)
+ 
+ 	if (priv->encoders[MESON_ENC_HDMI]) {
+ 		meson_encoder_hdmi = priv->encoders[MESON_ENC_HDMI];
++
++		mutex_lock(&meson_hdmi_color_format_lock);
++		if (meson_hdmi_color_format_encoder == meson_encoder_hdmi)
++			meson_hdmi_color_format_encoder = NULL;
++		mutex_unlock(&meson_hdmi_color_format_lock);
++
+ 		drm_bridge_remove(&meson_encoder_hdmi->bridge);
+ 	}
+ }
+diff --git a/include/drm/drm_connector.h b/include/drm/drm_connector.h
+index 521357184..6ccac3484 100644
+--- a/include/drm/drm_connector.h
++++ b/include/drm/drm_connector.h
+@@ -2184,6 +2184,14 @@ struct drm_connector {
+ 	 */
+ 	u32 force_bus_format;
+ 
++	/**
++	 * @preferred_color_format: Preferred output encoding, one
++	 * DRM_COLOR_FORMAT_* bit, or 0. It is tried first, with fallback to
++	 * the normal order, and ignored while @force_bus_format is set. Set by
++	 * the driver, not UAPI. A change needs a modeset.
++	 */
++	u32 preferred_color_format;
++
+ 	/**
+ 	 * @edid_override: Override EDID set via debugfs.
+ 	 *

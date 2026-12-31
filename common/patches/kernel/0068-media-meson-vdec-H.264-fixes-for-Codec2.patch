@@ -1,0 +1,337 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] media: meson: vdec: H.264 fixes for Android's Codec2
+
+Pictures got the wrong timestamp, or none:
+- Don't queue timestamps for buffers that hold only SPS, PPS or other non-VCL units.
+- Clear the frame offset registers at start. They held scratch canvas IDs.
+- Use the end-of-stream workaround only when exactly one picture is pending. The firmware
+  stall behind it is not fixed.
+- Trace input offsets and timestamps in debugfs.
+
+Decoding never started:
+- Start with at most 18 CAPTURE buffers queued. H.264 and VP9 could ask for 23, but an
+  Android Surface can queue only about 20. With 16 the H.264 firmware stalls.
+
+The first pictures had wrong luma:
+- Reset the VLD again once the memories are on, as the vendor driver does. Idea from John
+  O'Callaghan's patch carried by Armbian
+  (general-meson-vdec-h264-reset-vld-at-start.patch).
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/drivers/staging/media/meson/vdec/codec_h264.c b/drivers/staging/media/meson/vdec/codec_h264.c
+index c076160f3..96af3d173 100644
+--- a/drivers/staging/media/meson/vdec/codec_h264.c
++++ b/drivers/staging/media/meson/vdec/codec_h264.c
+@@ -736,6 +736,7 @@ static void codec_h264_check_timer(struct timer_list *timer)
+ 	    codec_h264_frame_done_no_signal(h264, core, mby_mbx) &&
+ 	    !codec_h264_harvest_blocked(sess, core, mby_mbx)) {
+ 		int fw_idx;
++		int pending = amvdec_count_ts(sess);
+ 
+ 		/*
+ 		 * A withheld picture still owns a timestamp after the last one
+@@ -747,7 +748,7 @@ static void codec_h264_check_timer(struct timer_list *timer)
+ 		 * client never sees EOS.  Nothing to deliver; hold for the
+ 		 * drain exactly as after a harvest (KI-152 below).
+ 		 */
+-		if (amvdec_drop_stale_ts(sess) == 0) {
++		if (pending == 0) {
+ 			h264->held_frame_harvested = true;
+ 			dev_info(core->dev,
+ 				 "H.264 KI-091: parked at last MB (MBY_MBX=0x%04x) with no picture outstanding; nothing to harvest\n",
+@@ -755,6 +756,14 @@ static void codec_h264_check_timer(struct timer_list *timer)
+ 			goto rearm;
+ 		}
+ 
++		/* The recon canvas cannot identify several pending pictures. */
++		if (pending != 1) {
++			dev_warn_ratelimited(core->dev,
++					     "H.264 EOS: %d pictures pending; not guessing recon timestamp\n",
++					     pending);
++			goto rearm;
++		}
++
+ 		fw_idx = codec_h264_harvest_held_frame(h264, core, sess);
+ 		if (fw_idx >= 0) {
+ 			h264->held_frame_harvested = true;
+@@ -1150,6 +1159,14 @@ static int codec_h264_start(struct amvdec_session *sess)
+ 		h264->hevc_powered = true;
+ 	}
+ 
++	/*
++	 * vdec_1_start() resets the VLD before the VDEC memories are powered
++	 * on. Reset it again, or the luma of the first pictures is corrupt.
++	 */
++	amvdec_write_dos(core, DOS_SW_RESET0, DOS_SW_RESET0_VLD);
++	amvdec_write_dos(core, DOS_SW_RESET0, 0);
++	amvdec_read_dos(core, DOS_SW_RESET0);
++
+ 	amvdec_write_dos_bits(core, POWER_CTL_VLD,
+ 			      POWER_CTL_VLD_MEM_GATE |
+ 			      POWER_CTL_VLD_PSCALE_CLK);
+@@ -1162,6 +1179,10 @@ static int codec_h264_start(struct amvdec_session *sess)
+ 	amvdec_write_dos(core, AV_SCRATCH_0, 0);
+ 	amvdec_write_dos(core, AV_SCRATCH_7, 0);
+ 	amvdec_write_dos(core, AV_SCRATCH_8, 0);
++	/* Frame-offset MSBs must not inherit the scratch-canvas prefill. */
++	amvdec_write_dos(core, AV_SCRATCH_A, 0);
++	amvdec_write_dos(core, AV_SCRATCH_B, 0);
++	amvdec_write_dos(core, AV_SCRATCH_C, 0);
+ 	amvdec_write_dos(core, AV_SCRATCH_D, 0);
+ 	amvdec_write_dos(core, AV_SCRATCH_F, 0);
+ 	amvdec_write_dos(core, AV_SCRATCH_J, 0);
+@@ -2474,10 +2495,10 @@ static void codec_h264_drain_finalize(struct amvdec_session *sess)
+ 		if (!h264->held_frame_harvested) {
+ 			u32 mby_mbx = amvdec_read_dos(core, MBY_MBX);
+ 
+-			/* No timestamp left: nothing withheld (see the timer). */
++			/* Only one pending picture can map to the recon canvas. */
+ 			if (codec_h264_frame_done_no_signal(h264, core,
+ 							    mby_mbx) &&
+-			    amvdec_drop_stale_ts(sess) > 0) {
++			    amvdec_count_ts(sess) == 1) {
+ 				int fw_idx = codec_h264_harvest_held_frame(h264,
+ 									   core,
+ 									   sess);
+diff --git a/drivers/staging/media/meson/vdec/esparser.c b/drivers/staging/media/meson/vdec/esparser.c
+index 7e189c5b6..c6b081ece 100644
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -398,6 +398,36 @@ static u32 esparser_get_offset(struct amvdec_session *sess)
+ 	return offset;
+ }
+ 
++/* Parameter-set access units do not produce a capture frame. */
++static bool esparser_h264_is_config_only(const u8 *data, u32 size)
++{
++	bool found = false;
++	u32 i;
++
++	if (!data)
++		return false;
++
++	for (i = 0; i + 3 < size; i++) {
++		if (data[i] || data[i + 1] || data[i + 2] != 1)
++			continue;
++
++		switch (data[i + 3] & 0x1f) {
++		case 6: /* SEI */
++		case 7: /* SPS */
++		case 8: /* PPS */
++		case 9: /* AUD */
++		case 12: /* filler */
++			found = true;
++			break;
++		default:
++			/* Includes VCL, extended slices and unrecognized data. */
++			return false;
++		}
++	}
++
++	return found;
++}
++
+ int
+ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ {
+@@ -481,8 +511,9 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 	 * CAPTURE frame is delivered under the config buffer's timestamp
+ 	 * (== bitstreamId 0), whose c2 Work was already completed+erased, so
+ 	 * CCodec reports "Work with bitstreamId=0 not found" -> C2_CORRUPTED.
+-	 * H.264 is immune: it matches timestamps by bitstream offset
+-	 * (amvdec_dst_buf_done_offset), which skips a spurious config entry.
++	 * H.264 normally matches by bitstream offset, but its EOS held-frame
++	 * recovery uses the timestamp FIFO too. Separate SPS and PPS buffers
++	 * must not leave abandoned Codec2 work IDs in that FIFO.
+ 	 *
+ 	 * Do not enqueue a decode-order ts for a config-only HEVC buffer, so
+ 	 * real pictures pop their own input buffer's ts.  Scoped to HEVC (the
+@@ -498,6 +529,10 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 			 skip_ts ? "NOT enqueued" : "ENQUEUED (skip disabled)");
+ 	}
+ 
++	if (sess->fmt_out->pixfmt == V4L2_PIX_FMT_H264 &&
++	    esparser_h264_is_config_only(vb2_plane_vaddr(vb, 0), payload_size))
++		skip_ts = true;
++
+ 	if (!skip_ts) {
+ 		ret = amvdec_add_ts(sess, vb->timestamp, vbuf->timecode, offset,
+ 				    vbuf->flags);
+@@ -690,7 +725,8 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 
+ 	vdec_dbg_log_esparser(core, vb2_plane_vaddr(vb, 0), payload_size);
+ 
+-	atomic_inc(&sess->esparser_queued_bufs);
++	if (!skip_ts)
++		atomic_inc(&sess->esparser_queued_bufs);
+ 	v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
+ 
+ 	return 0;
+diff --git a/drivers/staging/media/meson/vdec/vdec_debugfs.c b/drivers/staging/media/meson/vdec/vdec_debugfs.c
+index 4e3766eba..79ddcd42a 100644
+--- a/drivers/staging/media/meson/vdec/vdec_debugfs.c
++++ b/drivers/staging/media/meson/vdec/vdec_debugfs.c
+@@ -378,6 +378,9 @@ static const char * const vdec_event_names[] = {
+ 	[VDEC_EVT_DRAIN_WAIT_INACTIVE] = "DRAIN_WAIT_INACTIVE",
+ 	[VDEC_EVT_DRAIN_FLUSH_PENDING] = "DRAIN_FLUSH_PENDING",
+ 	[VDEC_EVT_DRAIN_FIRMWARE_HALTED] = "DRAIN_FIRMWARE_HALTED",
++	[VDEC_EVT_H264_INPUT_TS] = "H264_INPUT_TS",
++	[VDEC_EVT_H264_FRAME_OFFSET] = "H264_FRAME_OFFSET",
++	[VDEC_EVT_H264_OUTPUT_TS] = "H264_OUTPUT_TS",
+ };
+ 
+ static int session_log_show(struct seq_file *s, void *unused)
+diff --git a/drivers/staging/media/meson/vdec/vdec_debugfs.h b/drivers/staging/media/meson/vdec/vdec_debugfs.h
+index a8f32e93d..1d6c3acf7 100644
+--- a/drivers/staging/media/meson/vdec/vdec_debugfs.h
++++ b/drivers/staging/media/meson/vdec/vdec_debugfs.h
+@@ -198,6 +198,9 @@ enum vdec_dbg_event_type {
+ 	VDEC_EVT_DRAIN_WAIT_INACTIVE,
+ 	VDEC_EVT_DRAIN_FLUSH_PENDING,
+ 	VDEC_EVT_DRAIN_FIRMWARE_HALTED,
++	VDEC_EVT_H264_INPUT_TS,
++	VDEC_EVT_H264_FRAME_OFFSET,
++	VDEC_EVT_H264_OUTPUT_TS,
+ };
+ 
+ struct vdec_dbg_event {
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index 94f8df1cd..557632ab8 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -17,6 +17,9 @@
+ #include "vdec_hevc.h"
+ #include "codec_hevc_common.h"
+ 
++/* Most CAPTURE buffers a Surface client can have queued; see amvdec_src_change() */
++#define VDEC_MAX_CAPTURE_GATE	18
++
+ #define NUM_CANVAS_NV12 2
+ #define NUM_CANVAS_YUV420 3
+ 
+@@ -597,6 +600,10 @@ int amvdec_add_ts(struct amvdec_session *sess, u64 ts,
+ 	if (!new_ts)
+ 		return -ENOMEM;
+ 
++	if (sess->fmt_out->pixfmt == V4L2_PIX_FMT_H264)
++		vdec_dbg_log_event(sess->core, VDEC_EVT_H264_INPUT_TS,
++				   div_u64(ts, 1000), offset);
++
+ 	new_ts->ts = ts;
+ 	new_ts->tc = tc;
+ 	new_ts->offset = offset;
+@@ -630,36 +637,20 @@ unlock:
+ }
+ EXPORT_SYMBOL_GPL(amvdec_remove_ts);
+ 
+-/*
+- * amvdec_drop_stale_ts() - at an EOS drain, drop the timestamp records no
+- * picture can still claim, and return how many remain.
+- *
+- * Every picture still to come out of a drained stream displays after the
+- * last one delivered, so a record at or before sess->last_ts_done belongs to
+- * an input that produced no picture of its own -- a codec-config buffer
+- * (Android v4l2_codec2 sends SPS/PPS as bitstream 0, timestamp 0).  Left in
+- * the FIFO, it is what a picture delivered without a bitstream offset is
+- * stamped with.  Safe from atomic context.
+- */
+-int amvdec_drop_stale_ts(struct amvdec_session *sess)
++/* Count pending pictures without assuming timestamps arrive in order. */
++int amvdec_count_ts(struct amvdec_session *sess)
+ {
+-	struct amvdec_timestamp *tmp, *n;
++	struct amvdec_timestamp *tmp;
+ 	unsigned long flags;
+-	int left = 0;
++	int count = 0;
+ 
+ 	spin_lock_irqsave(&sess->ts_spinlock, flags);
+-	list_for_each_entry_safe(tmp, n, &sess->timestamps, list) {
+-		if (tmp->ts <= sess->last_ts_done) {
+-			list_del(&tmp->list);
+-			kfree(tmp);
+-		} else {
+-			left++;
+-		}
+-	}
++	list_for_each_entry(tmp, &sess->timestamps, list)
++		count++;
+ 	spin_unlock_irqrestore(&sess->ts_spinlock, flags);
+-	return left;
++	return count;
+ }
+-EXPORT_SYMBOL_GPL(amvdec_drop_stale_ts);
++EXPORT_SYMBOL_GPL(amvdec_count_ts);
+ 
+ static void dst_buf_done(struct amvdec_session *sess,
+ 			 struct vb2_v4l2_buffer *vbuf,
+@@ -697,6 +688,11 @@ static void dst_buf_done(struct amvdec_session *sess,
+ 		break;
+ 	}
+ 
++	if (sess->fmt_out->pixfmt == V4L2_PIX_FMT_H264)
++		vdec_dbg_log_event(sess->core, VDEC_EVT_H264_OUTPUT_TS,
++				   vbuf->vb2_buf.index,
++				   div_u64(timestamp, 1000));
++
+ 	vbuf->vb2_buf.timestamp = timestamp;
+ 	vbuf->sequence = sess->sequence_cap++;
+ 	vbuf->flags = flags;
+@@ -779,6 +775,10 @@ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
+ 	unsigned long flags;
+ 	bool clean_match = false;
+ 
++	if (sess->fmt_out->pixfmt == V4L2_PIX_FMT_H264)
++		vdec_dbg_log_event(sess->core, VDEC_EVT_H264_FRAME_OFFSET,
++				   vbuf->vb2_buf.index, offset);
++
+ 	spin_lock_irqsave(&sess->ts_spinlock, flags);
+ 
+ 	/* Look for our vififo offset to get the corresponding timestamp. */
+@@ -1068,6 +1068,30 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 		return;
+ 	}
+ 
++	/*
++	 * V4L2_CID_MIN_BUFFERS_FOR_CAPTURE doubles as the vb2 start gate (see
++	 * process_num_buffers()): start_streaming(), hence resume(), only runs
++	 * once this many CAPTURE buffers are queued. An Android Surface client
++	 * (v4l2_codec2) can never have more than its BufferQueue dequeue limit
++	 * queued, about 20 buffers. H.264 reports max_refs=16 for streams that
++	 * need a handful, so its DPB came out as 16 + 7 = 23, the gate could
++	 * not be reached, and the session sat idle after "Res. changed" with
++	 * no interrupts and no frames (VP9 at 720p did the same).
++	 *
++	 * The gate also decides how many buffers are canvased when the codec
++	 * resumes, and the firmware needs a DPB larger than its reference count.
++	 * Some streams declare 16 reference frames (level 5.0, max_refs=16), so
++	 * the gate must be at least 17. 16 made the H.264 firmware stall at the
++	 * first macroblock with no free slot. 18 leaves a spare slot and stays
++	 * under the roughly 20 buffers a Surface can have queued.
++	 */
++	if (dpb_size > VDEC_MAX_CAPTURE_GATE) {
++		dev_info(sess->core->dev,
++			 "DPB %u clamped to %u for the CAPTURE start gate\n",
++			 dpb_size, VDEC_MAX_CAPTURE_GATE);
++		dpb_size = VDEC_MAX_CAPTURE_GATE;
++	}
++
+ 	v4l2_ctrl_s_ctrl(sess->ctrl_min_buf_capture, dpb_size);
+ 
+ 	/*
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.h b/drivers/staging/media/meson/vdec/vdec_helpers.h
+index 169f5e79a..5baffc219 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -154,7 +154,7 @@ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
+ int amvdec_add_ts(struct amvdec_session *sess, u64 ts,
+ 		  struct v4l2_timecode tc, u32 offset, u32 flags);
+ void amvdec_remove_ts(struct amvdec_session *sess, u64 ts);
+-int amvdec_drop_stale_ts(struct amvdec_session *sess);
++int amvdec_count_ts(struct amvdec_session *sess);
+ 
+ /**
+  * amvdec_set_par_from_dar() - Set Pixel Aspect Ratio from Display Aspect Ratio

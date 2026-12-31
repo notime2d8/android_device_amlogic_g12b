@@ -1,0 +1,20 @@
+# Project: hardware/interfaces
+# Group: required
+# Label: The audio APEX no longer declares android.hardware.bluetooth.audio: the Max 3 Pro audio HAL runs on /vendor and links android.hardware.bluetooth.audio-impl, whose vendor VINTF fragment (bluetooth_audio.xml) already declares IBluetoothAudioProviderFactory/default. Two declarations fail the build's VINTF check.
+# Source: max3pro
+#
+diff --git a/audio/aidl/default/apex/com.android.hardware.audio/Android.bp b/audio/aidl/default/apex/com.android.hardware.audio/Android.bp
+index 510fee5..103a36c 100644
+--- a/audio/aidl/default/apex/com.android.hardware.audio/Android.bp
++++ b/audio/aidl/default/apex/com.android.hardware.audio/Android.bp
+@@ -47,7 +47,9 @@ apex {
+     prebuilts: [
+         "android.hardware.audio.service-aidl.example.rc",
+         "android.hardware.audio.service-aidl.xml",
+-        "android.hardware.bluetooth.audio.xml",
++        // Not here: android.hardware.bluetooth.audio-impl, which the audio
++        // HAL links, already installs the same declaration on /vendor
++        // (bluetooth_audio.xml), and VINTF rejects it twice (max3pro).
+         "audio_eraser_classifier_model",
+         "audio_eraser_separator_model",
+     ],

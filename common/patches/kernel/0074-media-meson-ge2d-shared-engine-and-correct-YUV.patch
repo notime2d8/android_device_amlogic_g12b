@@ -1,0 +1,443 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] media: meson-ge2d: share the engine safely, correct YUV and fills
+
+- Add a semaphore that owns the engine for each blit. The kernel API (used by DRM writeback)
+  and the V4L2 node could reset the engine under each other. Kernel API callers get -EBUSY if
+  they wait too long. Also fix a double runtime-PM release, reset the engine after a timeout,
+  clear state left by V4L2 jobs, and add XBGR8888 and ABGR8888.
+- Read and write 8-bit YUV formats as little-endian. Every group of 8 pixels was reversed;
+  NV12 to NV12 hid it by reversing twice.
+- Read NV12 chroma at the right position. It was one sample late in both directions. The end
+  bits must stay 3: 0 or 2 hangs the engine.
+- Set SRC1_FILL_COLOR_EN, without which a fill was a plain copy, and accept the full 32-bit
+  colour value.
+
+Checked on G12B with per-pixel patterns.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/drivers/media/platform/amlogic/meson-ge2d/ge2d.c b/drivers/media/platform/amlogic/meson-ge2d/ge2d.c
+index 43ad385ba..c607b9f3c 100644
+--- a/drivers/media/platform/amlogic/meson-ge2d/ge2d.c
++++ b/drivers/media/platform/amlogic/meson-ge2d/ge2d.c
+@@ -15,6 +15,7 @@
+ #include <linux/of.h>
+ #include <linux/reset.h>
+ #include <linux/sched.h>
++#include <linux/semaphore.h>
+ #include <linux/slab.h>
+ #include <linux/timer.h>
+ #include <linux/workqueue.h>
+@@ -454,10 +455,18 @@ struct meson_ge2d {
+ 	u32 burst_ctrl4;	/* GEN_CTRL4 bits [28:16] for AXI burst config */
+ 	struct meson_canvas *canvas;
+ 
++	/*
++	 * Owner of the engine from the first register write of a blit until
++	 * its completion (or timeout) has been handled. Taken by V4L2 jobs in
++	 * device_run() and by kernel-API blits; released from the interrupt
++	 * handler, hence a semaphore and not a mutex.
++	 */
++	struct semaphore engine;
++
+ 	/* Kernel API */
+ 	struct mutex kapi_lock;
+ 	struct completion kapi_done;
+-	bool kapi_active;
++	bool kapi_active;	/* claimed under hw_lock */
+ };
+ 
+ #define FMT(_fourcc, _alpha, _depth, _map)		\
+@@ -1800,15 +1809,23 @@ static int ge2d_hw_start(struct meson_ge2d *ge2d)
+ 		      * LITTLE, which swapped the Y<->chroma byte lanes -- the hw read
+ 		      * memory-YUYV [Y,Cb,Y,Cr] as UYVY [Cb,Y,Cr,Y], so black came out
+ 		      * NV12 Y=128,U=V=16 and decoded to pure green (KI 2026-06-06).
+-		      * All YUV (nv/planar/packed) -> BIG (0); RGB -> LITTLE. Deep-color
+-		      * YUV422 (10/12-bit placeholder formats) keeps its prior endian.
++		      * Packed YUV -> BIG (0); RGB -> LITTLE. Deep-color YUV422
++		      * (10/12-bit placeholder formats) keeps its prior endian.
++		      *
++		      * Semi-planar and planar YUV are read and written through
++		      * 8-bit canvases, and an 8-bit canvas must be LITTLE as well:
++		      * BIG reverses the bytes of every 64-bit word, so luma came
++		      * out mirrored in 8-pixel groups (and NV12 chroma in 4-pair
++		      * groups), on reads and on writes alike. NV12 -> NV12 hid it
++		      * (two reversals cancel), block-pattern tests could not see
++		      * it, and the scaled case looked like "wrong luma" (probed
++		      * 2026-11-12 on G12B with per-pixel patterns).
+ 		      */
+-		     ((src_yuv && !ctx->in.fmt->deep_color) ? 0 :
++		     ((src_yuv && !src_nv && !src_planar &&
++		       !ctx->in.fmt->deep_color) ? 0 :
+ 		      GE2D_SRC1_LITTLE_ENDIAN) |
+-		     (ctx->blend_mode ?
+-			GE2D_SRC2_LITTLE_ENDIAN :
+-			((dst_nv || dst_planar) ? 0 : GE2D_SRC2_LITTLE_ENDIAN)) |
+-		     ((dst_nv || dst_planar) ? 0 : GE2D_DST_LITTLE_ENDIAN) |
++		     GE2D_SRC2_LITTLE_ENDIAN |
++		     GE2D_DST_LITTLE_ENDIAN |
+ 		     (ctx->alpha < 255 ? GE2D_SRC1_GB_ALPHA_EN : 0) |
+ 		     GE2D_SRC2_COLOR_EXPAND_MODE |
+ 		     GE2D_SRC1_COLOR_EXPAND_MODE |
+@@ -1898,9 +1915,20 @@ static int ge2d_hw_start(struct meson_ge2d *ge2d)
+ 		 * wrong phase mis-extracts the interleaved lanes so the hw reads YUYV
+ 		 * [Y,Cb,Y,Cr] as UYVY [Cb,Y,Cr,Y] and black decodes to pure green
+ 		 * (NV12 Y=128,U=V=16). Use 0x08 for YUV->YUV, 0xc4 for YUV->RGB.
++		 *
++		 * Semi-planar and planar sources use 0x08 for both destinations.
++		 * Measured with a different chroma value in every column (and,
++		 * for the vertical phase, every row) on an unscaled blit: any
++		 * phase of 0x80 or more puts NV12 -> RGBA chroma one luma pixel
++		 * late (0xc4 included), anything below it is exact. On a scaled
++		 * blit 0x08 gives co-sited interpolation (output pixel 2n is
++		 * chroma sample n, 2n+1 the mean of n and n+1).
+ 		 */
++		bool chroma_plane = src_nv || src_planar;
++
+ 		fmt_ctrl = GE2D_SRC1_HFMT_EN |
+-			   FIELD_PREP(GE2D_SRC1_X_CHR_PHASE, dst_yuv ? 0x08 : 0xc4);
++			   FIELD_PREP(GE2D_SRC1_X_CHR_PHASE,
++				      (dst_yuv || chroma_plane) ? 0x08 : 0xc4);
+ 
+ 		/*
+ 		 * Multi-plane with vertical subsampling (4:2:0):
+@@ -1908,9 +1936,12 @@ static int ge2d_hw_start(struct meson_ge2d *ge2d)
+ 		 * BSP (ge2d_hw.c:1170-1178) sets y_chr_phase to 0xc4
+ 		 * for YUV->RGB with y_yc_ratio (non-reversed case).
+ 		 * For YUV->YUV it uses 0x4c (ge2d_hw.c:1194-1202).
++		 * Only semi-planar/planar sources get here; 0x4c is right for
++		 * RGB destinations as well (0xc4 is half a chroma row late,
++		 * same measurement as above).
+ 		 */
+ 		if (src_y_yc_ratio) {
+-			u8 y_phase = !dst_yuv ? 0xc4 : 0x4c;
++			u8 y_phase = 0x4c;
+ 
+ 			fmt_ctrl |= GE2D_SRC1_VFMT_EN |
+ 				    FIELD_PREP(GE2D_SRC1_Y_CHR_PHASE, y_phase);
+@@ -1966,11 +1997,15 @@ static int ge2d_hw_start(struct meson_ge2d *ge2d)
+ 	 * Y end gets the BSP's +1 expansion when y_yc_ratio is set
+ 	 * (ge2d_hw.c:1144 expands src1_y_end by one line so the vertical
+ 	 * chroma formatter has an extra line to interpolate); the
+-	 * y_extra_bit_start=2 / y_extra_bit_end=3 chroma-addressing bits
+-	 * are BSP ge2d_hw.c:1170-1179/1194-1203 (non-reversed 4:2:0).
++	 * y_extra_bit_end=3 chroma-addressing bits are BSP
++	 * ge2d_hw.c:1170-1179/1194-1203 (non-reversed 4:2:0).
++	 *
++	 * y_extra_bit_start is 0, not the BSP's 2: with 2 every chroma row
++	 * of an NV12 source came out one row late (row n carried row n-1,
++	 * row 0 doubled), on NV12 -> NV12 and NV12 -> RGBA alike. Start 0
++	 * or 1 is exact; end 0 or 2 hangs the engine.
+ 	 */
+ 	regmap_write(ge2d->map, GE2D_SRC1_Y_START_END,
+-		     (src_y_yc_ratio ? (2 << 30) : 0) |
+ 		     FIELD_PREP(GE2D_START, ctx->in.crop.top) |
+ 		     FIELD_PREP(GE2D_END,
+ 				src_y_yc_ratio ?
+@@ -1985,11 +2020,14 @@ static int ge2d_hw_start(struct meson_ge2d *ge2d)
+ 	 * (:1188-1189) for the non-reversed case. The earlier `!dst_yuv` gate
+ 	 * (YUV->RGB only) missed the YUV->YUV branch, so for PACKED YUYV->NV12
+ 	 * the chroma extraction was mis-addressed: the hw read YUYV [Y,Cb,Y,Cr]
+-	 * as UYVY [Cb,Y,Cr,Y] and black decoded to pure green. (Benign for
+-	 * semi-planar sources, where chroma is in a separate plane.)
++	 * as UYVY [Cb,Y,Cr,Y] and black decoded to pure green.
++	 *
++	 * Semi-planar and planar sources take x_extra_bit_start=0: with the
++	 * BSP's 2 every CbCr pair came out one pair late (pair n carried
++	 * pair n-1, pair 0 doubled). Packed YUYV keeps 2, as verified above.
+ 	 */
+ 	regmap_write(ge2d->map, GE2D_SRC1_X_START_END,
+-		     (src_x_yc_ratio ? (2 << 30) : 0) |
++		     (src_x_yc_ratio && !(src_nv || src_planar) ? (2 << 30) : 0) |
+ 		     FIELD_PREP(GE2D_START, ctx->in.crop.left) |
+ 		     FIELD_PREP(GE2D_END,
+ 				ctx->in.crop.left + ctx->in.crop.width - 1) |
+@@ -2275,6 +2313,13 @@ static int ge2d_hw_start(struct meson_ge2d *ge2d)
+ 		u32 cmd = (ctx->xy_swap ? GE2D_DST_XY_SWAP : 0) |
+ 			  (ctx->hflip ? GE2D_SRC1_X_REV : 0) |
+ 			  (ctx->vflip ? GE2D_SRC1_Y_REV : 0) |
++			  /*
++			   * GEN_CTRL0 SRC1_FILL_MODE only picks what fills the area
++			   * outside the SRC1 clip window; the source pixels are
++			   * replaced by SRC1_DEF_COLOR only with this bit (BSP
++			   * fillrect.c src1_fill_color_en -> CMD_CTRL bit 8).
++			   */
++			  (ctx->fillcolor ? GE2D_SRC1_FILL_COLOR_EN : 0) |
+ 			  GE2D_CBUS_CMD_WR;
+ 
+ 		if (ctx->blend_mode) {
+@@ -2345,6 +2390,7 @@ static void ge2d_job_timeout_work(struct work_struct *work)
+ 	v4l2_m2m_job_finish(ge2d->m2m_dev, ctx->fh.m2m_ctx);
+ 	pm_runtime_mark_last_busy(ge2d->dev);
+ 	pm_runtime_put_autosuspend(ge2d->dev);
++	up(&ge2d->engine);
+ }
+ 
+ /*
+@@ -2366,6 +2412,13 @@ static void device_run(void *priv)
+ 	unsigned long flags;
+ 	int ret;
+ 
++	/*
++	 * A kernel-API blit (DRM writeback) may own the engine: it resets and
++	 * reprograms it, and its completion interrupt is the same one. Wait
++	 * for it; it is bounded by the kernel-API timeout.
++	 */
++	down(&ge2d->engine);
++
+ 	pm_runtime_get_sync(ge2d->dev);
+ 
+ 	ge2d->curr = ctx;
+@@ -2392,6 +2445,7 @@ static void device_run(void *priv)
+ 		v4l2_m2m_job_finish(ge2d->m2m_dev, ctx->fh.m2m_ctx);
+ 		pm_runtime_mark_last_busy(ge2d->dev);
+ 		pm_runtime_put_autosuspend(ge2d->dev);
++		up(&ge2d->engine);
+ 		return;
+ 	}
+ 
+@@ -2422,9 +2476,20 @@ static irqreturn_t ge2d_isr(int irq, void *priv)
+ 	regmap_read(ge2d->map, GE2D_STATUS0, &intr);
+ 
+ 	if (!(intr & GE2D_GE2D_BUSY)) {
+-		/* Kernel API blit completion */
+-		if (ge2d->kapi_active) {
+-			ge2d->kapi_active = false;
++		unsigned long kflags;
++		bool kapi;
++
++		/*
++		 * Kernel API blit completion. The claim is under hw_lock so
++		 * that the blit's timeout path and this handler cannot both
++		 * finish it.
++		 */
++		spin_lock_irqsave(&ge2d->hw_lock, kflags);
++		kapi = ge2d->kapi_active;
++		ge2d->kapi_active = false;
++		spin_unlock_irqrestore(&ge2d->hw_lock, kflags);
++
++		if (kapi) {
+ 			pm_runtime_mark_last_busy(ge2d->dev);
+ 			pm_runtime_put_autosuspend(ge2d->dev);
+ 			complete(&ge2d->kapi_done);
+@@ -2502,6 +2567,7 @@ static irqreturn_t ge2d_isr(int irq, void *priv)
+ 			 */
+ 			pm_runtime_mark_last_busy(ge2d->dev);
+ 			pm_runtime_put_autosuspend(ge2d->dev);
++			up(&ge2d->engine);
+ 		}
+ 	}
+ 
+@@ -3274,7 +3340,12 @@ static const struct v4l2_ctrl_config ge2d_ctrl_fillcolor = {
+ 	.id   = V4L2_CID_USER_MESON_GE2D_FILLCOLOR,
+ 	.name = "Fill Color",
+ 	.type = V4L2_CTRL_TYPE_INTEGER,
+-	.min  = 0, .max = 0x7FFFFFFF, .step = 1, .def = 0,
++	/*
++	 * The colour is a 32-bit register value (R,G,B,A or Y,U,V,A from the
++	 * top byte down, in the SRC1 format); negative values carry the top
++	 * bit, so a red or luma above 127 can be asked for. 0 = no fill.
++	 */
++	.min  = S32_MIN, .max = S32_MAX, .step = 1, .def = 0,
+ };
+ 
+ static const struct v4l2_ctrl_config ge2d_ctrl_antiflicker = {
+@@ -3637,6 +3708,7 @@ static int ge2d_probe(struct platform_device *pdev)
+ 
+ 	mutex_init(&ge2d->mutex);
+ 	mutex_init(&ge2d->kapi_lock);
++	sema_init(&ge2d->engine, 1);
+ 	init_completion(&ge2d->kapi_done);
+ 	spin_lock_init(&ge2d->hw_lock);
+ 	timer_setup(&ge2d->job_timer, ge2d_job_timeout, 0);
+@@ -3826,6 +3898,10 @@ static const struct {
+ 				 8, true, false },
+ 	[GE2D_FMT_NV21]     = { GE2D_FORMAT_24BIT, GE2D_COLOR_MAP_NV21,
+ 				 8, true, false },
++	[GE2D_FMT_XBGR8888] = { GE2D_FORMAT_32BIT, GE2D_COLOR_MAP_ABGR8888,
++				 32, false, false },
++	[GE2D_FMT_ABGR8888] = { GE2D_FORMAT_32BIT, GE2D_COLOR_MAP_ABGR8888,
++				 32, false, true },
+ };
+ 
+ static struct meson_ge2d_dev *ge2d_kapi_get(struct device *dev)
+@@ -4018,6 +4094,14 @@ static void ge2d_kapi_hw_start(struct meson_ge2d *ge2d,
+ 	 */
+ 	regmap_write(ge2d->map, GE2D_DP_ONOFF_CTRL, 0);
+ 
++	/*
++	 * State that a V4L2 context may have left behind and that nothing
++	 * below overwrites: the SRC2 global alpha and the anti-flicker filter.
++	 */
++	if (ge2d->has_src2_alp)
++		regmap_update_bits(ge2d->map, GE2D_GEN_CTRL5, BIT(8), 0);
++	regmap_write(ge2d->map, GE2D_ANTIFLICK_CTRL0, 0);
++
+ 	/* GEN_CTRL0: SRC1 YC ratio flags and separate enable */
+ 	reg = src_x_yc_ratio ? GE2D_SRC1_X_YC_RATIO : 0;
+ 	if (src_nv)
+@@ -4030,9 +4114,10 @@ static void ge2d_kapi_hw_start(struct meson_ge2d *ge2d,
+ 		     FIELD_PREP(GE2D_SRC1_BURST_SIZE_CTRL, 0x3f) |
+ 		     FIELD_PREP(GE2D_SRC1_GB_ALPHA, 255));
+ 	regmap_write(ge2d->map, GE2D_GEN_CTRL2,
+-		     (src_nv ? 0 : GE2D_SRC1_LITTLE_ENDIAN) |
+-		     (dst_nv ? 0 : GE2D_SRC2_LITTLE_ENDIAN) |
+-		     (dst_nv ? 0 : GE2D_DST_LITTLE_ENDIAN) |
++		     /* NV12/NV21 too: see the endian note in ge2d_hw_start() */
++		     GE2D_SRC1_LITTLE_ENDIAN |
++		     GE2D_SRC2_LITTLE_ENDIAN |
++		     GE2D_DST_LITTLE_ENDIAN |
+ 		     GE2D_SRC2_COLOR_EXPAND_MODE |
+ 		     GE2D_SRC1_COLOR_EXPAND_MODE |
+ 		     FIELD_PREP(GE2D_DST1_COLOR_MAP,
+@@ -4076,18 +4161,20 @@ static void ge2d_kapi_hw_start(struct meson_ge2d *ge2d,
+ 
+ 	/* Chroma formatter: only for sources with chroma subsampling */
+ 	if (src_x_yc_ratio) {
++		/* NV12/NV21: same phases as the V4L2 path (see there) */
+ 		u32 fmt_ctrl = GE2D_SRC1_HFMT_EN |
+-			       FIELD_PREP(GE2D_SRC1_X_CHR_PHASE, 0xc4) |
++			       FIELD_PREP(GE2D_SRC1_X_CHR_PHASE,
++					  src_nv ? 0x08 : 0xc4) |
+ 			       GE2D_SRC1_CHFMT_RPT_PIX |
+ 			       GE2D_SRC1_CVFMT_RPT_PIX;
+ 
+ 		/*
+ 		 * NV12/NV21 sources have vertical chroma subsampling.
+-		 * BSP (ge2d_hw.c:1170-1178) sets y_chr_phase to 0xc4
+-		 * for YUV->RGB, 0x4c for YUV->YUV.
++		 * The BSP uses y_chr_phase 0xc4 for YUV->RGB; 0x4c is
++		 * exact for both (see the V4L2 path).
+ 		 */
+ 		if (src_nv) {
+-			u8 y_phase = !dst_yuv ? 0xc4 : 0x4c;
++			u8 y_phase = 0x4c;
+ 
+ 			fmt_ctrl |= GE2D_SRC1_VFMT_EN |
+ 				    FIELD_PREP(GE2D_SRC1_Y_CHR_PHASE, y_phase);
+@@ -4116,12 +4203,11 @@ static void ge2d_kapi_hw_start(struct meson_ge2d *ge2d,
+ 	 * and expand Y end by +1 for 4:2:0 vertical chroma formatter.
+ 	 */
+ 	regmap_write(ge2d->map, GE2D_SRC1_Y_START_END,
+-		     (src_nv ? (2 << 30) : 0) |
+ 		     FIELD_PREP(GE2D_END,
+ 				src_nv ? job->src_h : job->src_h - 1) |
+ 		     (src_nv ? (3 << 14) : 0));
+ 	regmap_write(ge2d->map, GE2D_SRC1_X_START_END,
+-		     (src_x_yc_ratio && !dst_yuv ? (2 << 30) : 0) |
++		     (src_x_yc_ratio && !dst_yuv && !src_nv ? (2 << 30) : 0) |
+ 		     FIELD_PREP(GE2D_END, job->src_w - 1) |
+ 		     (src_x_yc_ratio && !dst_yuv ? (3 << 14) : 0));
+ 	regmap_write(ge2d->map, GE2D_SRC2_Y_START_END,
+@@ -4197,7 +4283,8 @@ static int ge2d_kapi_blit(struct meson_ge2d_dev *gdev,
+ 	u8 src2_canvas = 0;
+ 	u8 dst1_canvas = 0, dst2_canvas = 0;
+ 	bool src_nv, dst_nv;
+-	unsigned long timeout;
++	unsigned long flags;
++	bool stuck = false;
+ 	int ret;
+ 
+ 	if (!ge2d->has_baddr && !ge2d->canvas)
+@@ -4212,6 +4299,15 @@ static int ge2d_kapi_blit(struct meson_ge2d_dev *gdev,
+ 
+ 	mutex_lock(&ge2d->kapi_lock);
+ 
++	/*
++	 * Wait for a V4L2 job in flight (bounded by its 700 ms watchdog) and
++	 * keep the next one out until this blit is finished.
++	 */
++	if (down_timeout(&ge2d->engine, msecs_to_jiffies(2000))) {
++		mutex_unlock(&ge2d->kapi_lock);
++		return -EBUSY;
++	}
++
+ 	pm_runtime_get_sync(ge2d->dev);
+ 
+ 	ret = ge2d_kapi_setup_addr(ge2d, job, src_nv, dst_nv,
+@@ -4221,17 +4317,38 @@ static int ge2d_kapi_blit(struct meson_ge2d_dev *gdev,
+ 	if (ret) {
+ 		pm_runtime_mark_last_busy(ge2d->dev);
+ 		pm_runtime_put_autosuspend(ge2d->dev);
+-		mutex_unlock(&ge2d->kapi_lock);
+-		return ret;
++		goto out;
+ 	}
+ 
+ 	reinit_completion(&ge2d->kapi_done);
++	spin_lock_irqsave(&ge2d->hw_lock, flags);
+ 	ge2d->kapi_active = true;
++	spin_unlock_irqrestore(&ge2d->hw_lock, flags);
+ 
+ 	ge2d_kapi_hw_start(ge2d, job);
+ 
+-	timeout = wait_for_completion_timeout(&ge2d->kapi_done,
+-					      msecs_to_jiffies(500));
++	if (!wait_for_completion_timeout(&ge2d->kapi_done,
++					 msecs_to_jiffies(500))) {
++		/* The interrupt handler may still win: whoever clears it. */
++		spin_lock_irqsave(&ge2d->hw_lock, flags);
++		stuck = ge2d->kapi_active;
++		ge2d->kapi_active = false;
++		spin_unlock_irqrestore(&ge2d->hw_lock, flags);
++	}
++
++	if (stuck) {
++		dev_err(ge2d->dev, "GE2D kernel blit timeout -- reset\n");
++		/* As the V4L2 watchdog: do not hand on a wedged engine. */
++		reset_control_assert(ge2d->rst);
++		if (ge2d_settle_us)
++			udelay(ge2d_settle_us);
++		reset_control_deassert(ge2d->rst);
++		if (ge2d_settle_us)
++			udelay(ge2d_settle_us);
++		pm_runtime_mark_last_busy(ge2d->dev);
++		pm_runtime_put_autosuspend(ge2d->dev);
++		ret = -ETIMEDOUT;
++	}
+ 
+ 	if (!ge2d->has_baddr) {
+ 		if (dst_nv)
+@@ -4243,17 +4360,11 @@ static int ge2d_kapi_blit(struct meson_ge2d_dev *gdev,
+ 		meson_canvas_free(ge2d->canvas, src1_canvas);
+ 	}
+ 
++out:
++	up(&ge2d->engine);
+ 	mutex_unlock(&ge2d->kapi_lock);
+ 
+-	if (!timeout) {
+-		ge2d->kapi_active = false;
+-		pm_runtime_mark_last_busy(ge2d->dev);
+-		pm_runtime_put_autosuspend(ge2d->dev);
+-		dev_err(ge2d->dev, "GE2D kernel blit timeout\n");
+-		return -ETIMEDOUT;
+-	}
+-
+-	return 0;
++	return ret;
+ }
+ 
+ static const struct meson_ge2d_ops ge2d_kapi_ops = {
+diff --git a/include/linux/soc/amlogic/meson-ge2d.h b/include/linux/soc/amlogic/meson-ge2d.h
+index 9ccd01578..a691e2c9a 100644
+--- a/include/linux/soc/amlogic/meson-ge2d.h
++++ b/include/linux/soc/amlogic/meson-ge2d.h
+@@ -13,12 +13,14 @@ struct meson_ge2d_dev;
+ 
+ /* Pixel formats for GE2D kernel API */
+ enum meson_ge2d_fmt {
+-	GE2D_FMT_XRGB8888,	/* [X][R][G][B] in memory (LE) */
++	GE2D_FMT_XRGB8888,	/* DRM_FORMAT_XRGB8888: B, G, R, X bytes */
+ 	GE2D_FMT_ARGB8888,
+ 	GE2D_FMT_RGB888,
+ 	GE2D_FMT_YUYV,		/* Packed YUV422 */
+ 	GE2D_FMT_NV12,		/* Semi-planar YUV420: Y + UV */
+ 	GE2D_FMT_NV21,		/* Semi-planar YUV420: Y + VU */
++	GE2D_FMT_XBGR8888,	/* DRM_FORMAT_XBGR8888: R, G, B, X bytes */
++	GE2D_FMT_ABGR8888,	/* DRM_FORMAT_ABGR8888: R, G, B, A bytes */
+ };
+ 
+ /**

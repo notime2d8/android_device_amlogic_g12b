@@ -1,0 +1,55 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] arm64: dts: amlogic: g12: throttle the video engines on a
+ passive trip
+
+map_vdec and map_ge2d were bound to cpu_hot, a "hot" trip. No governor
+drives a cooling device bound to a hot trip (step_wise skips hot and
+critical trips), so the decoder and GE2D cooling devices were never
+throttled. Add a passive cpu_media trip at the same 95 C and bind them
+to it.
+
+From Libre Computer linux-6.18.y-lc-20261109 (78e686f66b91).
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/amlogic/meson-g12-common.dtsi | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/amlogic/meson-g12-common.dtsi b/arch/arm64/boot/dts/amlogic/meson-g12-common.dtsi
+index 26042ebf9..369925663 100644
+--- a/arch/arm64/boot/dts/amlogic/meson-g12-common.dtsi
++++ b/arch/arm64/boot/dts/amlogic/meson-g12-common.dtsi
+@@ -2599,6 +2599,17 @@ cpu_passive: cpu-passive {
+ 					type = "passive";
+ 				};
+ 
++				/*
++				 * The media cooling devices' trip: passive, because
++				 * no governor drives a device bound to a "hot" trip
++				 * (step_wise skips hot and critical trips).
++				 */
++				cpu_media: cpu-media {
++					temperature = <95000>; /* millicelsius */
++					hysteresis = <2000>; /* millicelsius */
++					type = "passive";
++				};
++
+ 				cpu_hot: cpu-hot {
+ 					temperature = <95000>; /* millicelsius */
+ 					hysteresis = <2000>; /* millicelsius */
+@@ -2614,12 +2625,12 @@ cpu_critical: cpu-critical {
+ 
+ 			cooling-maps {
+ 				map_vdec {
+-					trip = <&cpu_hot>;
++					trip = <&cpu_media>;
+ 					cooling-device = <&vdec THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
+ 
+ 				map_ge2d {
+-					trip = <&cpu_hot>;
++					trip = <&cpu_media>;
+ 					cooling-device = <&ge2d THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
+ 			};

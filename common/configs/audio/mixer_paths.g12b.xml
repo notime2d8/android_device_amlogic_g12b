@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<!--
+     Powkiddy RGB10 Max 3 Pro mixer settings, loaded by the AIDL audio HAL
+     (android.hardware.audio.service-aidl.g12b) with libaudioroute.
+
+     Card RGB10-MAX-3-Pro, PCM 0:
+         FRDDR_A -> TDMOUT_B -> TDM_B -> RK817 (speaker, headphones).
+     HDMI has a separate card and mixer_paths.hdmi.xml.
+
+     This board wires the codec's "HP" output to the speaker and "SPK" to the headphone
+     jack. The control is "Playback Mux" in this kernel and "Playback Path" in ROCKNIX's;
+     the missing one is skipped.
+-->
+<mixer>
+    <!-- Defaults at HAL start: RK817 playback chain wired up -->
+    <ctl name="FRDDR_A SINK 1 SEL" value="OUT 1" />
+    <ctl name="FRDDR_A SRC 1 EN Switch" value="1" />
+    <ctl name="TDMOUT_B SRC SEL" value="IN 0" />
+
+    <ctl name="Playback Mux" value="HP" />
+    <ctl name="Playback Path" value="HP" />
+
+    <path name="speaker">
+        <ctl name="Playback Mux" value="HP" />
+        <ctl name="Playback Path" value="HP" />
+    </path>
+
+    <path name="headphone">
+        <ctl name="Playback Mux" value="SPK" />
+        <ctl name="Playback Path" value="SPK" />
+    </path>
+
+</mixer>

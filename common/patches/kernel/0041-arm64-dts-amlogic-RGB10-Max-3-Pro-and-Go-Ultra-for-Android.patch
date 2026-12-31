@@ -1,0 +1,385 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] arm64: dts: amlogic: RGB10 Max 3 Pro and ODROID-GO Ultra for Android
+
+Max 3 Pro: build the DTB, and add the Android key codes, HDMI with its own sound card and
+CEC, the second display pipeline (VIU2) and the Mali clocks and power model.
+
+- Connect all four I2S lanes to HDMI, for up to 8 audio channels.
+- Remove the inherited headphone switch. The board has no detect line and it always read
+  "inserted", so audio went to a silent headphone route.
+- CMA: 256 MiB on the Go Ultra and 384 MiB on the Max 3 Pro, which has HDMI and needs more
+  for 4K, instead of the 1 GiB in meson-g12-common.dtsi.
+- Name the RK818 clock outputs. They had the same names as the RK817's, so the second PMIC
+  failed to register them.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/arch/arm64/boot/dts/amlogic/Makefile b/arch/arm64/boot/dts/amlogic/Makefile
+index bea3c2539..930273644 100644
+--- a/arch/arm64/boot/dts/amlogic/Makefile
++++ b/arch/arm64/boot/dts/amlogic/Makefile
+@@ -38,6 +38,7 @@ dtb-$(CONFIG_ARCH_MESON) += meson-g12b-a311d-libretech-cm-rpi-cm5-io.dtb
+ dtb-$(CONFIG_ARCH_MESON) += meson-g12b-a311d-libretech-cm-v01-rpi-cm4-io.dtb
+ dtb-$(CONFIG_ARCH_MESON) += meson-g12b-a311d-libretech-cm-v01-rpi-cm5-io.dtb
+ dtb-$(CONFIG_ARCH_MESON) += meson-g12b-odroid-go-ultra.dtb
++dtb-$(CONFIG_ARCH_MESON) += meson-g12b-powkiddy-rgb10-max-3-pro.dtb
+ dtb-$(CONFIG_ARCH_MESON) += meson-g12b-odroid-n2-plus.dtb
+ dtb-$(CONFIG_ARCH_MESON) += meson-g12b-odroid-n2.dtb
+ dtb-$(CONFIG_ARCH_MESON) += meson-g12b-odroid-n2l.dtb
+diff --git a/arch/arm64/boot/dts/amlogic/meson-g12b-odroid-go-ultra.dts b/arch/arm64/boot/dts/amlogic/meson-g12b-odroid-go-ultra.dts
+index 018fb7c02..3749d898c 100644
+--- a/arch/arm64/boot/dts/amlogic/meson-g12b-odroid-go-ultra.dts
++++ b/arch/arm64/boot/dts/amlogic/meson-g12b-odroid-go-ultra.dts
+@@ -26,6 +26,18 @@
+ 		stdout-path = "serial0:115200n8";
+ 	};
+ 
++	reserved-memory {
++		/*
++		 * meson-g12-common.dtsi asks for 1 GiB (Libre Computer boards);
++		 * 256 MiB: panel scanout buffers and the dma-buf CMA heap, out
++		 * of 2 GiB.
++		 */
++		linux,cma {
++			size = <0x0 0x10000000>;
++			alloc-ranges = <0x0 0x00000000 0x0 0x40000000>;
++		};
++	};
++
+ 	bat: battery {
+ 		compatible = "simple-battery";
+ 		voltage-min-design-microvolt = <3500000>;
+@@ -407,6 +419,7 @@
+ 		interrupt-parent = <&gpio_intc>;
+ 		interrupts = <IRQID_GPIOAO_7 IRQ_TYPE_LEVEL_LOW>; /* GPIOAO_7 */
+ 		#clock-cells = <1>;
++		clock-output-names = "rk818-clkout1", "rk818-clkout2";
+ 
+ 		vcc1-supply = <&vdd_sys>;
+ 		vcc2-supply = <&vdd_sys>;
+diff --git a/arch/arm64/boot/dts/amlogic/meson-g12b-powkiddy-rgb10-max-3-pro.dts b/arch/arm64/boot/dts/amlogic/meson-g12b-powkiddy-rgb10-max-3-pro.dts
+index f0031368c..140551c17 100644
+--- a/arch/arm64/boot/dts/amlogic/meson-g12b-powkiddy-rgb10-max-3-pro.dts
++++ b/arch/arm64/boot/dts/amlogic/meson-g12b-powkiddy-rgb10-max-3-pro.dts
+@@ -1,6 +1,11 @@
+ // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+ /*
+  * Copyright (c) 2022-24 JELOS (https://github.com/JustEnoughLinuxOS)
++ *
++ * Android (LineageOS) additions for the Max 3 Pro device tree: key codes
++ * for the Android key layout, HDMI out with audio and CEC, the second
++ * display pipeline (VIU2) and the Mali kbase GPU node, and a 384 MiB CMA
++ * area instead of the Go Ultra's 256 MiB (see reserved-memory below).
+  */
+ 
+ /dts-v1/;
+@@ -11,32 +16,183 @@
+ 	compatible = "powkiddy,rgb10-max-3-pro", "amlogic,a311d", "amlogic,g12b";
+ 	model = "Powkiddy RGB10 MAX 3 Pro";
+ 
+-	/delete-node/ hp-detect-switch;
++	aliases {
++		display0 = &mipi_dsi;
++	};
++
++	/*
++	 * A 4K HDMI scanout buffer takes about 32 MiB and a 4K NV12 buffer
++	 * 12.5 MiB, so the Go Ultra's 256 MiB runs out. 384 MiB is enough for
++	 * 4K video at 1080p, or 1080p video at 4K. With the 160 MiB vdec-cma
++	 * pool it still fits below the 1 GiB alloc-ranges limit.
++	 */
++	reserved-memory {
++		linux,cma {
++			size = <0x0 0x18000000>;
++		};
++	};
++
++	/*
++	 * This board has no usable headphone detect line. The inherited node
++	 * always read "inserted", so audio went to a silent headphone route.
++	 */
++	gpio-keys {
++		/delete-node/ headphone-detect-switch;
++	};
++
++	hdmi-connector {
++		compatible = "hdmi-connector";
++		type = "a";
++
++		port {
++			hdmi_connector_in: endpoint {
++				remote-endpoint = <&hdmi_tx_tmds_out>;
++			};
++		};
++	};
+ 
++	/* No DC jack: GPIOAO_8 switches the HDMI 5V */
++	usb_pwr: regulator-usb-pwr {
++		compatible = "regulator-fixed";
++		regulator-name = "USB_PWR";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++		gpio = <&gpio_ao GPIOAO_8 GPIO_OPEN_DRAIN>;
++		enable-active-high;
++	};
++
++	/*
++	 * Key codes for the Android key layout (max3pro_gamepad.kl): D-pad =
++	 * arrow keys, A/B/X/Y, Home and Back as keys. The rocknix-joypad
++	 * driver reports the right stick as ABS_RX/ABS_RY.
++	 *
++	 *    *** Max 3 Pro switch layout (front) ***
++	 *  sw15 sw20                           sw19 sw16
++	 *     sw1        [  LCD  ]        sw8
++	 *  sw3   sw4                  sw7   sw5
++	 *     sw2                         sw6
++	 *  sw12 (L3)                      sw13 (R3)
++	 *  sw11 (Home) sw14 (Back)       sw18 (Select) sw17 (Start)
++	 */
+ 	joypad: odroid-go-ultra-joypad {
+ 		button-adc-deadzone = <400>;
+ 		button-adc-fuzz = <64>;
++
++		sw1 {
++			linux,code = <KEY_UP>;
++		};
++		sw2 {
++			linux,code = <KEY_DOWN>;
++		};
++		sw3 {
++			linux,code = <KEY_LEFT>;
++		};
++		sw4 {
++			linux,code = <KEY_RIGHT>;
++		};
++		sw5 {
++			linux,code = <BTN_SOUTH>;
++		};
++		sw6 {
++			linux,code = <BTN_EAST>;
++		};
++		sw7 {
++			linux,code = <BTN_WEST>;
++		};
++		sw8 {
++			linux,code = <BTN_NORTH>;
++		};
++		sw11 {
++			label = "Home";
++			linux,code = <KEY_HOMEPAGE>;
++		};
+ 		sw12 {
+ 			gpios = <&gpio GPIOX_17 GPIO_ACTIVE_LOW>;
++			label = "Thumb L";
++			linux,code = <BTN_THUMBL>;
+ 		};
+ 		sw13 {
+ 			gpios = <&gpio GPIOX_16 GPIO_ACTIVE_LOW>;
++			label = "Thumb R";
++			linux,code = <BTN_THUMBR>;
+ 		};
+ 		sw14 {
+ 			gpios = <&gpio GPIOX_11 GPIO_ACTIVE_LOW>;
++			label = "Back";
++			linux,code = <KEY_BACK>;
++		};
++		sw15 {
++			linux,code = <BTN_TL>;
++		};
++		sw16 {
++			linux,code = <BTN_TR>;
+ 		};
+ 		sw17 {
+ 			gpios = <&gpio GPIOX_13 GPIO_ACTIVE_LOW>;
++			label = "Start";
++			linux,code = <BTN_START>;
+ 		};
+ 		sw18 {
+ 			gpios = <&gpio GPIOX_12 GPIO_ACTIVE_LOW>;
++			label = "Select";
++			linux,code = <BTN_SELECT>;
++		};
++		sw19 {
++			linux,code = <BTN_TR2>;
++		};
++		sw20 {
++			linux,code = <BTN_TL2>;
+ 		};
+ 	};
+ 
+-        sound {
++	/* The inherited RK817 card keeps FRDDR_A / TDMOUT_B / TDM_B. */
++	sound {
+ 		model = "RGB10-MAX-3-Pro";
+ 	};
+ 
++	/* Independent DPCM chain; PCM 0 on the card named HDMI. */
++	sound-hdmi {
++		compatible = "amlogic,axg-sound-card";
++		model = "HDMI";
++		audio-aux-devs = <&tdmout_c>;
++		audio-routing = "TDMOUT_C IN 1", "FRDDR_B OUT 2",
++				"TDM_C Playback", "TDMOUT_C OUT";
++		clocks = <&clkc CLKID_MPLL2>, <&clkc CLKID_MPLL0>,
++			 <&clkc CLKID_MPLL1>;
++
++		dai-link-0 {
++			sound-dai = <&frddr_b>;
++		};
++
++		/*
++		 * 8-channel HDMI interface: one 2-slot I2S lane per channel
++		 * pair. dw-hdmi enables as many of its four I2S inputs as the
++		 * stream has channel pairs, so stereo still uses lane 0 only.
++		 * Compressed audio (IEC 61937) is 2-channel and uses lane 0.
++		 */
++		dai-link-1 {
++			sound-dai = <&tdmif_c>;
++			dai-format = "i2s";
++			dai-tdm-slot-tx-mask-0 = <1 1>;
++			dai-tdm-slot-tx-mask-1 = <1 1>;
++			dai-tdm-slot-tx-mask-2 = <1 1>;
++			dai-tdm-slot-tx-mask-3 = <1 1>;
++			mclk-fs = <256>;
++
++			codec-0 {
++				sound-dai = <&tohdmitx TOHDMITX_I2S_IN_C>;
++			};
++		};
++
++		dai-link-2 {
++			sound-dai = <&tohdmitx TOHDMITX_I2S_OUT>;
++
++			codec {
++				sound-dai = <&hdmi_tx>;
++			};
++		};
++	};
++
+ 	opp-table-0 {
+ 		opp-1800000000 {
+ 			opp-hz = /bits/ 64 <1800000000>;
+@@ -51,4 +207,121 @@
+ 		/delete-node/ opp-2304000000;
+ 		/delete-node/ opp-2400000000;
+ 	};
++
++	/*
++	 * Mali kbase (gpu/ in the device tree, Arm r51p0): the clock the
++	 * Meson clock tree really gives for each OPP, used by kbase devfreq.
++	 */
++	opp-table-gpu {
++		opp-124999998 {
++			opp-hz-real = /bits/ 64 <124999998>;
++		};
++		opp-249999996 {
++			opp-hz-real = /bits/ 64 <249999996>;
++		};
++		opp-285714281 {
++			opp-hz-real = /bits/ 64 <285714281>;
++		};
++		opp-399999994 {
++			opp-hz-real = /bits/ 64 <399999994>;
++		};
++		opp-499999992 {
++			opp-hz-real = /bits/ 64 <499999992>;
++		};
++		opp-666666656 {
++			opp-hz-real = /bits/ 64 <666666656>;
++		};
++		opp-799999987 {
++			opp-hz-real = /bits/ 64 <799999987>;
++		};
++	};
++};
++
++&cecb_AO {
++	pinctrl-0 = <&cec_ao_b_h_pins>;
++	pinctrl-names = "default";
++	status = "okay";
++	hdmi-phandle = <&hdmi_tx>;
++};
++
++&tohdmitx {
++	status = "okay";
++};
++
++/* HDMI audio path (sound node above) */
++&frddr_b {
++	status = "okay";
++};
++
++&tdmif_c {
++	status = "okay";
++};
++
++&tdmout_c {
++	status = "okay";
++};
++
++&hdmi_tx {
++	pinctrl-0 = <&hdmitx_hpd_pins>, <&hdmitx_ddc_pins>;
++	pinctrl-names = "default";
++	hdmi-supply = <&usb_pwr>;
++	status = "okay";
++};
++
++&hdmi_tx_tmds_port {
++	hdmi_tx_tmds_out: endpoint {
++		remote-endpoint = <&hdmi_connector_in>;
++	};
++};
++
++&npu {
++	status = "okay";
++};
++
++/*
++ * The VIU2 vsync interrupt (SPI 56) makes the DRM driver add a second CRTC, so
++ * the panel and HDMI can run at the same time. meson_drm.dsi_on_viu2=1 swaps
++ * them, meson_drm.viu2_rotator=1 adds the experimental VIU2 rotator. Remove
++ * the interrupt for a single CRTC.
++ */
++&vpu {
++	interrupts = <GIC_SPI 3 IRQ_TYPE_EDGE_RISING>,
++		     <GIC_SPI 56 IRQ_TYPE_EDGE_RISING>;
++	interrupt-names = "vsync", "viu2-vsync";
++};
++
++/* Mali kbase GPU node (ROCKNIX): power model for the thermal IPA governor */
++&mali_vulkan {
++	ipa-model = "mali-simple-power-model";
++
++	gpu_power_model: power-model {
++		compatible = "arm,mali-simple-power-model";
++		static-coefficient = <2427750>;
++		dynamic-coefficient = <4687>;
++		ts = <20000 2000 (-20) 2>;
++		/* The temperature for the static power: the SoC die sensor */
++		thermal-zone = "cpu-thermal";
++	};
++};
++
++/*
++ * The G12B has no GPU temperature sensor, so cool the GPU from cpu-thermal at
++ * the CPUs' passive trip. g12-common maps the panfrost node, which is disabled
++ * here; map the kbase node instead.
++ */
++&cpu_thermal {
++	cooling-maps {
++		map_gpu {
++			trip = <&cpu_passive>;
++			cooling-device = <&mali_vulkan THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++		};
++	};
++};
++
++&ddr_thermal {
++	cooling-maps {
++		map {
++			cooling-device = <&mali_vulkan THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++		};
++	};
+ };

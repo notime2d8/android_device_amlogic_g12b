@@ -1,0 +1,1724 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] wifi: rtw88: backport upstream USB and core changes
+
+Bring drivers/net/wireless/realtek/rtw88 up to Linus's tree as of
+2026-10-09 (rtw-next-2026-10-08) for the USB adapters this device
+supports: RTL8821AU/8812AU/8814AU/8821CU/8822BU/8822CU/8723DU.
+
+Includes the USB, RX descriptor validation, TX report, monitor-mode,
+coex, DTIM and firmware MAC address fixes. The SDIO, PCI and RTL8723B(S)
+parts are left out; their config options are off in max3pro_defconfig.
+
+6.18 adaptation: kzalloc_obj() takes an explicit GFP_KERNEL (fw.c).
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+---
+diff --git a/drivers/net/wireless/realtek/rtw88/bf.c b/drivers/net/wireless/realtek/rtw88/bf.c
+index c827c4a28..7313ecc5c 100644
+--- a/drivers/net/wireless/realtek/rtw88/bf.c
++++ b/drivers/net/wireless/realtek/rtw88/bf.c
+@@ -124,8 +124,11 @@ void rtw_bf_init_bfer_entry_mu(struct rtw_dev *rtwdev,
+ void rtw_bf_cfg_sounding(struct rtw_dev *rtwdev, struct rtw_vif *vif,
+ 			 enum rtw_trx_desc_rate rate)
+ {
++	u8 csi_rsc = CSI_RSC_FOLLOW_RX_PACKET_BW;
+ 	u32 psf_ctl = 0;
+-	u8 csi_rsc = 0x1;
++
++	if (rtwdev->chip->id == RTW_CHIP_TYPE_8822C)
++		csi_rsc = CSI_RSC_PRIMARY_20M_BW;
+ 
+ 	psf_ctl = rtw_read32(rtwdev, REG_BBPSF_CTRL) |
+ 		  BIT_WMAC_USE_NDPARATE |
+@@ -134,7 +137,8 @@ void rtw_bf_cfg_sounding(struct rtw_dev *rtwdev, struct rtw_vif *vif,
+ 	rtw_write8_mask(rtwdev, REG_SND_PTCL_CTRL, BIT_MASK_BEAMFORM,
+ 			RTW_SND_CTRL_SOUNDING);
+ 	rtw_write8(rtwdev, REG_SND_PTCL_CTRL + 3, 0x26);
+-	rtw_write8_clr(rtwdev, REG_RXFLTMAP1, BIT_RXFLTMAP1_BF_REPORT_POLL);
++	rtwdev->hal.rxfltmap1 &= ~BIT_RXFLTMAP1_BF_REPORT_POLL;
++	rtw_write16(rtwdev, REG_RXFLTMAP1, rtwdev->hal.rxfltmap1);
+ 	rtw_write8_clr(rtwdev, REG_RXFLTMAP4, BIT_RXFLTMAP4_BF_REPORT_POLL);
+ 
+ 	if (vif->net_type == RTW_NET_AP_MODE)
+@@ -266,7 +270,8 @@ void rtw_bf_enable_bfee_mu(struct rtw_dev *rtwdev, struct rtw_vif *vif,
+ 	rtw_write16_set(rtwdev, REG_RXFLTMAP0, BIT_RXFLTMAP0_ACTIONNOACK);
+ 
+ 	/* accept NDPA and BF report poll */
+-	rtw_write16_set(rtwdev, REG_RXFLTMAP1, BIT_RXFLTMAP1_BF);
++	rtwdev->hal.rxfltmap1 |= BIT_RXFLTMAP1_BF;
++	rtw_write16(rtwdev, REG_RXFLTMAP1, rtwdev->hal.rxfltmap1);
+ }
+ EXPORT_SYMBOL(rtw_bf_enable_bfee_mu);
+ 
+@@ -387,6 +392,9 @@ void rtw_bf_cfg_csi_rate(struct rtw_dev *rtwdev, u8 rssi, u8 cur_rate,
+ 	csi_cfg = rtw_read32(rtwdev, REG_BBPSF_CTRL) & ~BIT_MASK_CSI_RATE;
+ 	cur_rrsr = rtw_read16(rtwdev, REG_RRSR);
+ 
++	if (rtwdev->chip->id == RTW_CHIP_TYPE_8822C)
++		csi_cfg |= BIT_CSI_FORCE_RATE;
++
+ 	if (rssi >= 40) {
+ 		if (cur_rate != DESC_RATE54M) {
+ 			cur_rrsr |= BIT(DESC_RATE54M);
+diff --git a/drivers/net/wireless/realtek/rtw88/bf.h b/drivers/net/wireless/realtek/rtw88/bf.h
+index 7b40c2c03..a5d3010e6 100644
+--- a/drivers/net/wireless/realtek/rtw88/bf.h
++++ b/drivers/net/wireless/realtek/rtw88/bf.h
+@@ -33,6 +33,7 @@
+ #define BIT_SHIFT_R_MU_RL		12
+ #define BIT_SHIFT_WMAC_TXMU_ACKPOLICY	4
+ #define BIT_SHIFT_CSI_RATE		24
++#define BIT_CSI_FORCE_RATE		BIT(15)
+ 
+ #define BIT_MASK_R_MU_RL (R_MU_RL << BIT_SHIFT_R_MU_RL)
+ #define BIT_MASK_R_MU_TABLE_VALID	0x3f
+@@ -48,6 +49,12 @@
+ #define RTW_SND_CTRL_REMOVE	0x98
+ #define RTW_SND_CTRL_SOUNDING	0x9B
+ 
++enum csi_rsc {
++	CSI_RSC_PRIMARY_20M_BW = 0,
++	CSI_RSC_FOLLOW_RX_PACKET_BW = 1,
++	CSI_RSC_DUPLICATE_MODE = 2,
++};
++
+ enum csi_seg_len {
+ 	HAL_CSI_SEG_4K = 0,
+ 	HAL_CSI_SEG_8K = 1,
+diff --git a/drivers/net/wireless/realtek/rtw88/coex.c b/drivers/net/wireless/realtek/rtw88/coex.c
+index b4dc6ff2c..37c336def 100644
+--- a/drivers/net/wireless/realtek/rtw88/coex.c
++++ b/drivers/net/wireless/realtek/rtw88/coex.c
+@@ -485,6 +485,13 @@ static void rtw_coex_monitor_bt_ctr(struct rtw_dev *rtwdev)
+ 		"[BTCoex], Hi-Pri Rx/Tx: %d/%d, Lo-Pri Rx/Tx: %d/%d\n",
+ 		coex_stat->hi_pri_rx, coex_stat->hi_pri_tx,
+ 		coex_stat->lo_pri_rx, coex_stat->lo_pri_tx);
++
++	if (coex_stat->wl_under_lps || coex_stat->wl_under_ips ||
++	    (coex_stat->hi_pri_rx > 60000 && coex_stat->hi_pri_tx == 60000 &&
++	     coex_stat->lo_pri_rx > 60000 && coex_stat->lo_pri_tx == 60000))
++		coex_stat->bt_ctr_ok = false;
++	else
++		coex_stat->bt_ctr_ok = true;
+ }
+ 
+ static void rtw_coex_monitor_bt_enable(struct rtw_dev *rtwdev)
+@@ -1959,14 +1966,18 @@ static void rtw_coex_action_bt_hid(struct rtw_dev *rtwdev)
+ 	struct rtw_coex *coex = &rtwdev->coex;
+ 	struct rtw_coex_stat *coex_stat = &coex->stat;
+ 	struct rtw_efuse *efuse = &rtwdev->efuse;
++	bool is_bt_ctr_hi = false, is_toggle_table = false;
+ 	u8 table_case, tdma_case;
+ 	u32 slot_type = 0;
+-	bool bt_multi_link_remain = false, is_toggle_table = false;
+ 
+ 	rtw_dbg(rtwdev, RTW_DBG_COEX, "[BTCoex], %s()\n", __func__);
+ 	rtw_coex_set_ant_path(rtwdev, false, COEX_SET_ANT_2G);
+ 	rtw_coex_set_rf_para(rtwdev, chip->wl_rf_para_rx[0]);
+ 
++	if (coex_stat->bt_ctr_ok &&
++	    coex_stat->lo_pri_rx + coex_stat->lo_pri_tx > 360)
++		is_bt_ctr_hi = true;
++
+ 	if (efuse->share_ant) {
+ 		/* Shared-Ant */
+ 		if (coex_stat->bt_ble_exist) {
+@@ -1980,28 +1991,31 @@ static void rtw_coex_action_bt_hid(struct rtw_dev *rtwdev)
+ 			}
+ 		} else {
+ 			/* Legacy HID  */
+-			if (coex_stat->bt_profile_num == 1 &&
+-			    (coex_stat->bt_multi_link ||
+-			    (coex_stat->lo_pri_rx +
+-			     coex_stat->lo_pri_tx > 360) ||
+-			     coex_stat->bt_slave ||
+-			     bt_multi_link_remain)) {
+-				slot_type = TDMA_4SLOT;
+-				table_case = 12;
+-				tdma_case = 20;
+-			} else if (coex_stat->bt_a2dp_active) {
++			if (coex_stat->bt_a2dp_active) {
+ 				table_case = 9;
+ 				tdma_case = 18;
++			} else if (coex_stat->bt_profile_num == 1 &&
++				   (coex_stat->bt_multi_link &&
++				    (is_bt_ctr_hi || coex_stat->bt_slave ||
++				     coex_stat->bt_multi_link_remain))) {
++				if (coex_stat->wl_gl_busy &&
++				    (coex_stat->wl_rx_rate <= 3 ||
++				     coex_stat->wl_rts_rx_rate <= 3))
++					table_case = 13;
++				else
++					table_case = 12;
++
++				tdma_case = 26;
+ 			} else if (coex_stat->bt_418_hid_exist &&
+ 				   coex_stat->wl_gl_busy) {
+ 				is_toggle_table = true;
+ 				slot_type = TDMA_4SLOT;
+-				table_case = 9;
+-				tdma_case = 24;
++				table_case = 32;
++				tdma_case = 27;
+ 			} else if (coex_stat->bt_ble_hid_exist &&
+ 				   coex_stat->wl_gl_busy) {
+-				table_case = 32;
+-				tdma_case = 9;
++				table_case = 36;
++				tdma_case = 0;
+ 			} else {
+ 				table_case = 9;
+ 				tdma_case = 9;
+@@ -3095,6 +3109,9 @@ void rtw_coex_bt_info_notify(struct rtw_dev *rtwdev, u8 *buf, u8 length)
+ 	for (i = 0; i < COEX_BTINFO_LENGTH; i++)
+ 		coex_stat->bt_info_c2h[rsp_source][i] = buf[i];
+ 
++	if (rtwdev->chip->id == RTW_CHIP_TYPE_8821A)
++		coex_stat->bt_info_c2h[rsp_source][5] = 0;
++
+ 	/* get the same info from bt, skip it */
+ 	if (coex_stat->bt_info_c2h[rsp_source][1] == coex_stat->bt_info_lb2 &&
+ 	    coex_stat->bt_info_c2h[rsp_source][2] == coex_stat->bt_info_lb3 &&
+diff --git a/drivers/net/wireless/realtek/rtw88/debug.c b/drivers/net/wireless/realtek/rtw88/debug.c
+index b67d69b01..1061a1f4d 100644
+--- a/drivers/net/wireless/realtek/rtw88/debug.c
++++ b/drivers/net/wireless/realtek/rtw88/debug.c
+@@ -315,6 +315,11 @@ static int rtw_debugfs_get_rsvd_page(struct seq_file *m, void *v)
+ 	int i;
+ 	int ret;
+ 
++	if (!buf_size) {
++		seq_puts(m, "usage: echo <page_offset> <page_num> > rsvd_page\n");
++		return 0;
++	}
++
+ 	buf = vzalloc(buf_size);
+ 	if (!buf)
+ 		return -ENOMEM;
+@@ -1051,10 +1056,7 @@ static ssize_t rtw_debugfs_set_force_lowest_basic_rate(struct file *filp,
+ 	if (err)
+ 		return err;
+ 
+-	if (input)
+-		set_bit(RTW_FLAG_FORCE_LOWEST_RATE, rtwdev->flags);
+-	else
+-		clear_bit(RTW_FLAG_FORCE_LOWEST_RATE, rtwdev->flags);
++	assign_bit(RTW_FLAG_FORCE_LOWEST_RATE, rtwdev->flags, input);
+ 
+ 	return count;
+ }
+diff --git a/drivers/net/wireless/realtek/rtw88/fw.c b/drivers/net/wireless/realtek/rtw88/fw.c
+index c68a9fff6..e0bde0680 100644
+--- a/drivers/net/wireless/realtek/rtw88/fw.c
++++ b/drivers/net/wireless/realtek/rtw88/fw.c
+@@ -279,6 +279,9 @@ static void rtw_fw_adaptivity_result(struct rtw_dev *rtwdev, u8 *payload,
+ 	const struct rtw_hw_reg_offset *edcca_th = rtwdev->chip->edcca_th;
+ 	struct rtw_c2h_adaptivity *result = (struct rtw_c2h_adaptivity *)payload;
+ 
++	if (!edcca_th)
++		return;
++
+ 	rtw_dbg(rtwdev, RTW_DBG_ADAPTIVITY,
+ 		"Adaptivity: density %x igi %x l2h_th_init %x l2h %x h2l %x option %x\n",
+ 		result->density, result->igi, result->l2h_th_init, result->l2h,
+@@ -1331,7 +1334,7 @@ static struct rtw_rsvd_page *rtw_alloc_rsvd_page(struct rtw_dev *rtwdev,
+ {
+ 	struct rtw_rsvd_page *rsvd_pkt = NULL;
+ 
+-	rsvd_pkt = kzalloc(sizeof(*rsvd_pkt), GFP_KERNEL);
++	rsvd_pkt = kzalloc_obj(*rsvd_pkt, GFP_KERNEL);
+ 
+ 	if (!rsvd_pkt)
+ 		return NULL;
+diff --git a/drivers/net/wireless/realtek/rtw88/mac80211.c b/drivers/net/wireless/realtek/rtw88/mac80211.c
+index 766f22d31..2a9b09fa7 100644
+--- a/drivers/net/wireless/realtek/rtw88/mac80211.c
++++ b/drivers/net/wireless/realtek/rtw88/mac80211.c
+@@ -281,12 +281,18 @@ static void rtw_ops_configure_filter(struct ieee80211_hw *hw,
+ 	struct rtw_dev *rtwdev = hw->priv;
+ 
+ 	*new_flags &= FIF_ALLMULTI | FIF_OTHER_BSS | FIF_FCSFAIL |
+-		      FIF_BCN_PRBRESP_PROMISC;
++		      FIF_BCN_PRBRESP_PROMISC | FIF_CONTROL;
+ 
+ 	mutex_lock(&rtwdev->mutex);
+ 
+ 	rtw_leave_lps_deep(rtwdev);
+ 
++	if (changed_flags & FIF_CONTROL) {
++		if (*new_flags & FIF_CONTROL)
++			rtw_write16(rtwdev, REG_RXFLTMAP1, 0xffff);
++		else
++			rtw_write16(rtwdev, REG_RXFLTMAP1, rtwdev->hal.rxfltmap1);
++	}
+ 	if (changed_flags & FIF_ALLMULTI) {
+ 		if (*new_flags & FIF_ALLMULTI)
+ 			rtwdev->hal.rcr |= BIT_AM;
+@@ -468,6 +474,7 @@ static int rtw_ops_start_ap(struct ieee80211_hw *hw,
+ 
+ 	mutex_lock(&rtwdev->mutex);
+ 	rtw_write32_set(rtwdev, REG_TCR, BIT_TCR_UPDATE_HGQMD);
++	rtw_write16(rtwdev, REG_ATIMWND, ATIMWND_AP);
+ 	rtwdev->ap_active = true;
+ 	rtw_store_op_chan(rtwdev, true);
+ 	chip->ops->phy_calibration(rtwdev);
+@@ -484,6 +491,7 @@ static void rtw_ops_stop_ap(struct ieee80211_hw *hw,
+ 
+ 	mutex_lock(&rtwdev->mutex);
+ 	rtw_write32_clr(rtwdev, REG_TCR, BIT_TCR_UPDATE_HGQMD);
++	rtw_write16(rtwdev, REG_ATIMWND, ATIMWND_DEFAULT);
+ 	rtwdev->ap_active = false;
+ 	if (!rtw_core_check_sta_active(rtwdev))
+ 		rtw_clear_op_chan(rtwdev);
+@@ -597,7 +605,7 @@ static int rtw_ops_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		hw_key_idx = key->keyidx;
+ 	}
+ 
+-	if (hw_key_idx > sec->total_cam_num) {
++	if (hw_key_idx >= sec->total_cam_num) {
+ 		ret = -ENOSPC;
+ 		goto out;
+ 	}
+diff --git a/drivers/net/wireless/realtek/rtw88/main.c b/drivers/net/wireless/realtek/rtw88/main.c
+index dde2ea6a0..0f23498b5 100644
+--- a/drivers/net/wireless/realtek/rtw88/main.c
++++ b/drivers/net/wireless/realtek/rtw88/main.c
+@@ -1483,6 +1483,8 @@ void rtw_core_scan_start(struct rtw_dev *rtwdev, struct rtw_vif *rtwvif,
+ 
+ 	set_bit(RTW_FLAG_DIG_DISABLE, rtwdev->flags);
+ 	set_bit(RTW_FLAG_SCANNING, rtwdev->flags);
++
++	rtw_phy_dig_set_max_coverage(rtwdev);
+ }
+ 
+ void rtw_core_scan_complete(struct rtw_dev *rtwdev, struct ieee80211_vif *vif,
+@@ -1494,6 +1496,7 @@ void rtw_core_scan_complete(struct rtw_dev *rtwdev, struct ieee80211_vif *vif,
+ 	if (!rtwvif)
+ 		return;
+ 
++	rtw_phy_dig_reset(rtwdev);
+ 	clear_bit(RTW_FLAG_SCANNING, rtwdev->flags);
+ 	clear_bit(RTW_FLAG_DIG_DISABLE, rtwdev->flags);
+ 
+@@ -1802,6 +1805,7 @@ static void rtw_load_firmware_cb(const struct firmware *firmware, void *context)
+ {
+ 	struct rtw_fw_state *fw = context;
+ 	struct rtw_dev *rtwdev = fw->rtwdev;
++	struct wiphy *wiphy = rtwdev->hw->wiphy;
+ 
+ 	if (!firmware || !firmware->data) {
+ 		rtw_err(rtwdev, "failed to request firmware\n");
+@@ -1816,6 +1820,11 @@ static void rtw_load_firmware_cb(const struct firmware *firmware, void *context)
+ 	rtw_info(rtwdev, "%sFirmware version %u.%u.%u, H2C version %u\n",
+ 		 fw->type == RTW_WOWLAN_FW ? "WOW " : "",
+ 		 fw->version, fw->sub_version, fw->sub_index, fw->h2c_version);
++
++	if (fw->type == RTW_NORMAL_FW)
++		snprintf(wiphy->fw_version, sizeof(wiphy->fw_version),
++			 "%u.%u.%u",
++			 fw->version, fw->sub_version, fw->sub_index);
+ }
+ 
+ static int rtw_load_firmware(struct rtw_dev *rtwdev, enum rtw_fw_type type)
+@@ -2051,8 +2060,11 @@ static int rtw_chip_efuse_info_setup(struct rtw_dev *rtwdev)
+ 	efuse->ext_lna_5g = efuse->lna_type_5g & BIT(3) ? 1 : 0;
+ 
+ 	if (!is_valid_ether_addr(efuse->addr)) {
+-		eth_random_addr(efuse->addr);
+-		dev_warn(rtwdev->dev, "efuse MAC invalid, using random\n");
++		if (device_get_mac_address(rtwdev->dev, efuse->addr)) {
++			eth_random_addr(efuse->addr);
++			dev_warn(rtwdev->dev,
++				 "failed to get valid MAC address, using random\n");
++		}
+ 	}
+ 
+ out_disable:
+diff --git a/drivers/net/wireless/realtek/rtw88/main.h b/drivers/net/wireless/realtek/rtw88/main.h
+index 1ab70214c..d59f6e323 100644
+--- a/drivers/net/wireless/realtek/rtw88/main.h
++++ b/drivers/net/wireless/realtek/rtw88/main.h
+@@ -194,6 +194,7 @@ enum rtw_chip_type {
+ 	RTW_CHIP_TYPE_8723D,
+ 	RTW_CHIP_TYPE_8821C,
+ 	RTW_CHIP_TYPE_8703B,
++	RTW_CHIP_TYPE_8723B,
+ 	RTW_CHIP_TYPE_8821A,
+ 	RTW_CHIP_TYPE_8812A,
+ 	RTW_CHIP_TYPE_8814A,
+@@ -377,6 +378,7 @@ enum rtw_flags {
+ 	RTW_FLAG_RESTARTING,
+ 	RTW_FLAG_RESTART_TRIGGERING,
+ 	RTW_FLAG_FORCE_LOWEST_RATE,
++	RTW_FLAG_SWITCHING_USB_MODE,
+ 
+ 	NUM_OF_RTW_FLAGS,
+ };
+@@ -432,6 +434,11 @@ enum rtw_wow_flags {
+ 	RTW_WOW_FLAG_MAX,
+ };
+ 
++enum rtw_quirk_dis_caps {
++	QUIRK_DIS_CAP_PCI_ASPM,
++	QUIRK_DIS_CAP_LPS_DEEP,
++};
++
+ /* the power index is represented by differences, which cck-1s & ht40-1s are
+  * the base values, so for 1s's differences, there are only ht20 & ofdm
+  */
+@@ -1475,6 +1482,7 @@ struct rtw_coex_stat {
+ 	bool bt_game_hid_exist;
+ 	bool bt_hid_handle_cnt;
+ 	bool bt_mailbox_reply;
++	bool bt_ctr_ok;
+ 
+ 	bool wl_under_lps;
+ 	bool wl_under_ips;
+@@ -1957,6 +1965,7 @@ struct rtw_sar {
+ 
+ struct rtw_hal {
+ 	u32 rcr;
++	u16 rxfltmap1;
+ 
+ 	u32 chip_version;
+ 	u8 cut_version;
+@@ -2187,6 +2196,12 @@ static inline bool rtw_chip_has_tx_stbc(struct rtw_dev *rtwdev)
+ 	return rtwdev->chip->tx_stbc;
+ }
+ 
++static inline bool rtw_is_8723bs(struct rtw_dev *rtwdev)
++{
++	return rtwdev->chip->id == RTW_CHIP_TYPE_8723B &&
++	       rtwdev->hci.type == RTW_HCI_TYPE_SDIO;
++}
++
+ static inline u8 rtw_acquire_macid(struct rtw_dev *rtwdev)
+ {
+ 	unsigned long mac_id;
+diff --git a/drivers/net/wireless/realtek/rtw88/phy.c b/drivers/net/wireless/realtek/rtw88/phy.c
+index 55be0d8e0..e2515a662 100644
+--- a/drivers/net/wireless/realtek/rtw88/phy.c
++++ b/drivers/net/wireless/realtek/rtw88/phy.c
+@@ -370,6 +370,26 @@ static void rtw_phy_statistics(struct rtw_dev *rtwdev)
+ #define DIG_CVRG_MIN				0x1c
+ #define DIG_RSSI_GAIN_OFFSET			15
+ 
++void rtw_phy_dig_set_max_coverage(struct rtw_dev *rtwdev)
++{
++	/* Lower values result in greater coverage. */
++	rtw_dbg(rtwdev, RTW_DBG_PHY, "Setting IGI=%#x for max coverage\n",
++		DIG_CVRG_MIN);
++
++	rtw_phy_dig_write(rtwdev, DIG_CVRG_MIN);
++}
++
++void rtw_phy_dig_reset(struct rtw_dev *rtwdev)
++{
++	struct rtw_dm_info *dm_info = &rtwdev->dm_info;
++	u8 last_igi;
++
++	last_igi = dm_info->igi_history[0];
++	rtw_dbg(rtwdev, RTW_DBG_PHY, "Resetting IGI=%#x\n", last_igi);
++
++	rtw_phy_dig_write(rtwdev, last_igi);
++}
++
+ static bool
+ rtw_phy_dig_check_damping(struct rtw_dm_info *dm_info)
+ {
+@@ -791,6 +811,45 @@ static void rtw_phy_cck_pd(struct rtw_dev *rtwdev)
+ 		chip->ops->cck_pd_set(rtwdev, level);
+ }
+ 
++void rtw_phy_cck_pd_set(struct rtw_dev *rtwdev, u8 new_lvl)
++{
++	static const u8 pd[CCK_PD_LV_MAX] = {0x40, 0x83, 0xcd, 0xdd, 0xed};
++	struct rtw_dm_info *dm_info = &rtwdev->dm_info;
++
++	/*
++	 * Override rtw_phy_cck_pd_lv_link(). It implements something
++	 * like type 2/3/4. We need type 1 here.
++	 */
++	if (rtw_is_assoc(rtwdev)) {
++		if (dm_info->min_rssi > 60) {
++			new_lvl = CCK_PD_LV3;
++		} else if (dm_info->min_rssi > 35) {
++			new_lvl = CCK_PD_LV2;
++		} else if (dm_info->min_rssi > 20) {
++			if (dm_info->cck_fa_avg > 500)
++				new_lvl = CCK_PD_LV2;
++			else if (dm_info->cck_fa_avg < 250)
++				new_lvl = CCK_PD_LV1;
++			else
++				return;
++		} else {
++			new_lvl = CCK_PD_LV1;
++		}
++	}
++
++	rtw_dbg(rtwdev, RTW_DBG_PHY, "lv: (%d) -> (%d)\n",
++		dm_info->cck_pd_lv[RTW_CHANNEL_WIDTH_20][RF_PATH_A], new_lvl);
++
++	if (dm_info->cck_pd_lv[RTW_CHANNEL_WIDTH_20][RF_PATH_A] == new_lvl)
++		return;
++
++	dm_info->cck_fa_avg = CCK_FA_AVG_RESET;
++	dm_info->cck_pd_lv[RTW_CHANNEL_WIDTH_20][RF_PATH_A] = new_lvl;
++
++	rtw_write8(rtwdev, REG_CCK_PD_TH, pd[new_lvl]);
++}
++EXPORT_SYMBOL(rtw_phy_cck_pd_set);
++
+ static void rtw_phy_pwr_track(struct rtw_dev *rtwdev)
+ {
+ 	rtwdev->chip->ops->pwr_track(rtwdev);
+diff --git a/drivers/net/wireless/realtek/rtw88/phy.h b/drivers/net/wireless/realtek/rtw88/phy.h
+index c9e6b8696..8a843aac7 100644
+--- a/drivers/net/wireless/realtek/rtw88/phy.h
++++ b/drivers/net/wireless/realtek/rtw88/phy.h
+@@ -65,6 +65,7 @@ void rtw_phy_config_swing_table(struct rtw_dev *rtwdev,
+ 				struct rtw_swing_table *swing_table);
+ void rtw_phy_set_edcca_th(struct rtw_dev *rtwdev, u8 l2h, u8 h2l);
+ void rtw_phy_adaptivity_set_mode(struct rtw_dev *rtwdev);
++void rtw_phy_cck_pd_set(struct rtw_dev *rtwdev, u8 new_lvl);
+ void rtw_phy_parsing_cfo(struct rtw_dev *rtwdev,
+ 			 struct rtw_rx_pkt_stat *pkt_stat);
+ void rtw_phy_tx_path_diversity(struct rtw_dev *rtwdev);
+@@ -146,6 +147,8 @@ static inline int rtw_check_supported_rfe(struct rtw_dev *rtwdev)
+ }
+ 
+ void rtw_phy_dig_write(struct rtw_dev *rtwdev, u8 igi);
++void rtw_phy_dig_reset(struct rtw_dev *rtwdev);
++void rtw_phy_dig_set_max_coverage(struct rtw_dev *rtwdev);
+ 
+ struct rtw_power_params {
+ 	u8 pwr_base;
+diff --git a/drivers/net/wireless/realtek/rtw88/reg.h b/drivers/net/wireless/realtek/rtw88/reg.h
+index 08e949497..afcdb66fd 100644
+--- a/drivers/net/wireless/realtek/rtw88/reg.h
++++ b/drivers/net/wireless/realtek/rtw88/reg.h
+@@ -8,7 +8,9 @@
+ #define REG_SYS_FUNC_EN		0x0002
+ #define BIT_FEN_EN_25_1		BIT(13)
+ #define BIT_FEN_ELDR		BIT(12)
++#define BIT_FEN_PPLL		BIT(7)
+ #define BIT_FEN_PCIEA		BIT(6)
++#define BIT_FEN_DIO_PCIE	BIT(5)
+ #define BIT_FEN_CPUEN		BIT(2)
+ #define BIT_FEN_USBA		BIT(2)
+ #define BIT_FEN_BB_GLB_RST	BIT(1)
+@@ -19,6 +21,7 @@
+ #define BIT_PFM_WOWL		BIT(3)
+ #define BIT_APFM_OFFMAC		BIT(9)
+ #define REG_APS_FSMCO		0x0004
++#define BIT_EN_PDN		BIT(4)
+ #define APS_FSMCO_MAC_ENABLE	BIT(8)
+ #define APS_FSMCO_MAC_OFF	BIT(9)
+ #define APS_FSMCO_HW_POWERDOWN	BIT(15)
+@@ -67,6 +70,9 @@
+ #define BIT_SHIFT_LDO25_VOLTAGE	4
+ #define BIT_LDO25_EN		BIT(7)
+ 
++#define REG_PWR_DATA		0x0038
++#define BIT_EEPRPAD_RFE_CTRL_EN	BIT(11)
++
+ #define REG_ACLK_MON		0x3e
+ 
+ #define REG_GPIO_MUXCFG		0x0040
+@@ -105,6 +111,12 @@
+ #define BIT_BTGP_SPI_EN		BIT(20)
+ #define BIT_LED1DIS		BIT(15)
+ #define BIT_SW_DPDT_SEL_DATA	BIT(0)
++#define REG_BT_ANT_SEL		0x0067
++#define BIT_BT_SEL_BY_WIFI	BIT(5)
++/* 0x006b is the high byte of the 16 bit register at 0x006a. */
++#define REG_BT_EFUSE_CTRL	0x006b
++#define BIT_BT_PWR_CUT		BIT(6)
++#define BIT_BT_OUT_ISO		BIT(7)
+ #define REG_WL_BT_PWR_CTRL	0x0068
+ #define BIT_BT_FUNC_EN		BIT(18)
+ #define BIT_BT_DIG_CLK_EN	BIT(8)
+@@ -301,6 +313,8 @@
+ #define REG_HMEBOX3		0x01DC
+ #define REG_LLT_INIT		0x01E0
+ #define BIT_LLT_WRITE_ACCESS	BIT(30)
++#define REG_RFK_FW_ACK		0x01E7
++#define BIT_RFK_FW_ACK		BIT(0)
+ #define REG_HMEBOX0_EX		0x01F0
+ #define REG_HMEBOX1_EX		0x01F4
+ #define REG_HMEBOX2_EX		0x01F8
+@@ -429,6 +443,8 @@
+ #define REG_ARFRH5		0x04A8
+ #define REG_SW_AMPDU_BURST_MODE_CTRL 0x04BC
+ #define BIT_PRE_TX_CMD		BIT(6)
++#define REG_PKT_VO_VI_LIFE_TIME	0x04C0
++#define REG_PKT_BE_BK_LIFE_TIME	0x04C2
+ #define REG_QUEUE_CTRL		0x04C6
+ #define BIT_PTA_WL_TX_EN	BIT(4)
+ #define BIT_PTA_EDCCA_EN	BIT(5)
+@@ -437,6 +453,8 @@
+ #define REG_PROT_MODE_CTRL	0x04C8
+ #define REG_MAX_AGGR_NUM	0x04CA
+ #define REG_BAR_MODE_CTRL	0x04CC
++#define REG_MACID_PKT_DROP0	0x04D0
++#define REG_MACID_PKT_SLEEP	0x04D4
+ #define REG_PRECNT_CTRL		0x04E5
+ #define BIT_BTCCA_CTRL		(BIT(0) | BIT(1))
+ #define BIT_EN_PRECNT		BIT(11)
+@@ -483,6 +501,8 @@
+ #define REG_DRVERLYINT		0x0558
+ #define REG_BCNDMATIM		0x0559
+ #define REG_ATIMWND		0x055A
++#define ATIMWND_DEFAULT		0x2
++#define ATIMWND_AP		0xa
+ #define REG_USTIME_TSF		0x055C
+ #define REG_BCN_MAX_ERR		0x055D
+ #define REG_RXTSF_OFFSET_CCK	0x055E
+@@ -518,6 +538,7 @@
+ #define BIT_UC_MD_EN		BIT(16)
+ #define BIT_RXSK_PERPKT		BIT(15)
+ #define BIT_HTC_LOC_CTRL	BIT(14)
++#define BIT_AMF			BIT(13)
+ #define BIT_RPFM_CAM_ENABLE	BIT(12)
+ #define BIT_TA_BCN		BIT(11)
+ #define BIT_RCR_ADF		BIT(11)
+@@ -544,6 +565,7 @@
+ #define REG_ACKTO		0x0640
+ #define REG_EIFS		0x0642
+ #define REG_NAV_CTRL		0x0650
++#define REG_NAV_UPPER		0x0652
+ #define REG_WMAC_TRXPTCL_CTL	0x0668
+ #define BIT_RFMOD		(BIT(7) | BIT(8))
+ #define BIT_RFMOD_80M		BIT(8)
+@@ -579,6 +601,7 @@
+ #define REG_BT_COEX_V2		0x0762
+ #define BIT_GNT_BT_POLARITY	BIT(12)
+ #define BIT_LTE_COEX_EN		BIT(7)
++#define REG_BT_CONTROL		0x0764
+ #define REG_GNT_BT		0x0765
+ #define BIT_PTA_SW_CTL		GENMASK(4, 3)
+ #define REG_BT_COEX_ENH_INTR_CTRL	0x76E
+@@ -604,12 +627,20 @@
+ #define BIT_RX_PSEL_RST		(BIT(28) | BIT(29))
+ #define REG_TXPSEL		0x080C
+ #define REG_RX_GAIN_EN		0x081c
++#define REG_FPGA0_XA_HSSI_PARM2	0x0824
++#define HSSI_3WIRE_ADDR_LEN	0x400
++#define HSSI_3WIRE_DATA_LEN	0x800
+ #define REG_CCASEL		0x082C
++#define REG_FPGA0_XB_HSSI_PARM2	0x082C
+ #define REG_PDMFTH		0x0830
+ #define REG_BWINDICATION	0x0834
+ #define REG_CCA2ND		0x0838
+ #define REG_L1PKTH		0x0848
+ #define REG_CLKTRK		0x0860
++#define REG_FPGA0_XA_RF_INT_OE	0x0860
++#define REG_FPGA0_XB_RF_INT_OE	0x0864
++#define REG_FPGA0_XA_RF_SW_CTRL	0x0870
++#define RFSI_RFENV		0x10
+ #define REG_CSI_MASK_SETTING1	0x0874
+ #define REG_NBI_SETTING		0x087c
+ #define BIT_NBI_ENABLE		BIT(13)
+@@ -628,6 +659,9 @@
+ #define REG_PSD			0x0910
+ #define BIT_PSD_INI		GENMASK(23, 22)
+ #define REG_SINGLE_TONE_CONT_TX	0x0914
++#define REG_RFE_CTRL_ANTA_SRC	0x0930
++#define REG_RFE_CTRL_ANT_SW	0x0944
++#define BIT_RFE_CTRL_ANT_SW_SEL	GENMASK(1, 0)
+ #define REG_AGC_TABLE		0x0958
+ #define REG_RFE_CTRL_E		0x0974
+ #define REG_2ND_CCA_CTRL	0x0976
+@@ -647,6 +681,7 @@
+ #define REG_CCA_MF		0x0a20
+ #define BIT_MBC_WIN		GENMASK(5, 4)
+ #define REG_CCK0_TX_FILTER1	0x0a20
++#define REG_CCK_SWING		0x0a22
+ #define REG_CCK0_TX_FILTER2	0x0a24
+ #define REG_CCK0_DEBUG_PORT	0x0a28
+ #define REG_CCK0_FAREPORT	0x0a2c
+@@ -681,6 +716,7 @@
+ #define REG_RX_IQC_AB_A		0x0c10
+ #define REG_RX_IQC_CD_A		0x0c14
+ #define REG_TXSCALE_A		0x0c1c
++#define REG_B_RXIQI		0x0c1c
+ #define BB_SWING_MASK		GENMASK(31, 21)
+ #define REG_TX_AGC_A_CCK_11_CCK_1		0xc20
+ #define REG_TX_AGC_A_OFDM18_OFDM6		0xc24
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw8703b.c b/drivers/net/wireless/realtek/rtw88/rtw8703b.c
+index 821c28d9c..25456f036 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw8703b.c
++++ b/drivers/net/wireless/realtek/rtw88/rtw8703b.c
+@@ -187,11 +187,39 @@ static const struct rtw_pwr_seq_cmd trans_pre_enable_8703b[] = {
+ };
+ 
+ static const struct rtw_pwr_seq_cmd trans_carddis_to_cardemu_8703b[] = {
++	/* clear WL suspend enable and HW power down enable */
+ 	{0x0005,
+ 	 RTW_PWR_CUT_ALL_MSK,
+ 	 RTW_PWR_INTF_ALL_MSK,
+ 	 RTW_PWR_ADDR_MAC,
+-	 RTW_PWR_CMD_WRITE, BIT(7), 0},
++	 RTW_PWR_CMD_WRITE, BIT(3) | BIT(7), 0},
++	/* withdraw the SDIO suspend request */
++	{0x0086,
++	 RTW_PWR_CUT_ALL_MSK,
++	 RTW_PWR_INTF_SDIO_MSK,
++	 RTW_PWR_ADDR_SDIO,
++	 RTW_PWR_CMD_WRITE, BIT(0), 0},
++	/* and wait for the interface to leave the suspended state */
++	{0x0086,
++	 RTW_PWR_CUT_ALL_MSK,
++	 RTW_PWR_INTF_SDIO_MSK,
++	 RTW_PWR_ADDR_SDIO,
++	 RTW_PWR_CMD_POLLING, BIT(1), BIT(1)},
++	/* disable WL suspend */
++	{0x0005,
++	 RTW_PWR_CUT_ALL_MSK,
++	 RTW_PWR_INTF_ALL_MSK,
++	 RTW_PWR_ADDR_MAC,
++	 RTW_PWR_CMD_WRITE, BIT(3) | BIT(4), 0},
++	/*
++	 * take the 12H LDO back out of sleep mode, which the card-disable
++	 * transition put it into
++	 */
++	{0x0023,
++	 RTW_PWR_CUT_ALL_MSK,
++	 RTW_PWR_INTF_SDIO_MSK,
++	 RTW_PWR_ADDR_MAC,
++	 RTW_PWR_CMD_WRITE, BIT(4), 0},
+ 	{TRANS_SEQ_END},
+ };
+ 
+@@ -412,7 +440,7 @@ static const struct rtw_pwr_seq_cmd trans_act_to_reset_mcu_8703b[] = {
+ static const struct rtw_pwr_seq_cmd trans_act_to_lps_8703b[] = {
+ 	{0x0301,
+ 	 RTW_PWR_CUT_ALL_MSK,
+-	 RTW_PWR_INTF_ALL_MSK,
++	 RTW_PWR_INTF_PCI_MSK,
+ 	 RTW_PWR_ADDR_MAC,
+ 	 RTW_PWR_CMD_WRITE, 0xff, 0xff},
+ 	{0x0522,
+@@ -902,7 +930,7 @@ static s8 get_cck_rx_pwr(struct rtw_dev *rtwdev, u8 lna_idx, u8 vga_idx)
+ static void query_phy_status_cck(struct rtw_dev *rtwdev, u8 *phy_raw,
+ 				 struct rtw_rx_pkt_stat *pkt_stat)
+ {
+-	struct phy_status_8703b *phy_status = (struct phy_status_8703b *)phy_raw;
++	struct phy_status_8723x *phy_status = (struct phy_status_8723x *)phy_raw;
+ 	u8 vga_idx = phy_status->cck_agc_rpt_ofdm_cfosho_a & VGA_BITS;
+ 	u8 lna_idx = phy_status->cck_agc_rpt_ofdm_cfosho_a & LNA_L_BITS;
+ 	s8 rx_power;
+@@ -924,7 +952,7 @@ static void query_phy_status_cck(struct rtw_dev *rtwdev, u8 *phy_raw,
+ static void query_phy_status_ofdm(struct rtw_dev *rtwdev, u8 *phy_raw,
+ 				  struct rtw_rx_pkt_stat *pkt_stat)
+ {
+-	struct phy_status_8703b *phy_status = (struct phy_status_8703b *)phy_raw;
++	struct phy_status_8723x *phy_status = (struct phy_status_8723x *)phy_raw;
+ 	struct rtw_dm_info *dm_info = &rtwdev->dm_info;
+ 	s8 val_s8;
+ 
+@@ -1794,6 +1822,11 @@ static const struct coex_table_para table_sant_8703b[] = {
+ 	{0x66556aaa, 0x6a5a6aaa}, /* case-30 */
+ 	{0xffffffff, 0x5aaa5aaa},
+ 	{0x56555555, 0x5a5a5aaa},
++	{0xdaffdaff, 0xdaffdaff},
++	{0xddffddff, 0xddffddff},
++	{0xe5555555, 0xe5555555}, /* case-35 */
++	{0xea5a5a5a, 0xea5a5a5a},
++	{0xea6a6a6a, 0xea6a6a6a},
+ };
+ 
+ /* Shared-Antenna TDMA */
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw8703b.h b/drivers/net/wireless/realtek/rtw88/rtw8703b.h
+index 3e2da2e67..51e9038e7 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw8703b.h
++++ b/drivers/net/wireless/realtek/rtw88/rtw8703b.h
+@@ -16,62 +16,7 @@ extern const struct rtw_chip_info rtw8703b_hw_spec;
+ #define BIT_LNA_H_MASK BIT(3)
+ #define BIT_LNA_L_MASK GENMASK(2, 0)
+ 
+-struct phy_rx_agc_info {
+-#ifdef __LITTLE_ENDIAN
+-	u8 gain: 7;
+-	u8 trsw: 1;
+-#else
+-	u8 trsw: 1;
+-	u8 gain: 7;
+-#endif
+-} __packed;
+-
+-/* This struct is called phy_status_rpt_8192cd in the vendor driver,
+- * there might be potential to share it with drivers for other chips
+- * of the same generation.
+- */
+-struct phy_status_8703b {
+-	struct phy_rx_agc_info path_agc[2];
+-	u8 ch_corr[2];
+-	u8 cck_sig_qual_ofdm_pwdb_all;
+-	/* for CCK: bits 0:4: VGA index, bits 5:7: LNA index (low) */
+-	u8 cck_agc_rpt_ofdm_cfosho_a;
+-	/* for CCK: bit 7 is high bit of LNA index if long report type */
+-	u8 cck_rpt_b_ofdm_cfosho_b;
+-	u8 reserved_1;
+-	u8 noise_power_db_msb;
+-	s8 path_cfotail[2];
+-	u8 pcts_mask[2];
+-	s8 stream_rxevm[2];
+-	u8 path_rxsnr[2];
+-	u8 noise_power_db_lsb;
+-	u8 reserved_2[3];
+-	u8 stream_csi[2];
+-	u8 stream_target_csi[2];
+-	s8 sig_evm;
+-	u8 reserved_3;
+-
+-#ifdef __LITTLE_ENDIAN
+-	u8 antsel_rx_keep_2: 1;
+-	u8 sgi_en: 1;
+-	u8 rxsc: 2;
+-	u8 idle_long: 1;
+-	u8 r_ant_train_en: 1;
+-	u8 ant_sel_b: 1;
+-	u8 ant_sel: 1;
+-#else /* __BIG_ENDIAN */
+-	u8 ant_sel: 1;
+-	u8 ant_sel_b: 1;
+-	u8 r_ant_train_en: 1;
+-	u8 idle_long: 1;
+-	u8 rxsc: 2;
+-	u8 sgi_en: 1;
+-	u8 antsel_rx_keep_2: 1;
+-#endif
+-} __packed;
+-
+ /* Baseband registers */
+-#define REG_BB_PWR_SAV5_11N 0x0818
+ /* BIT(11) should be 1 for 8703B *and* 8723D, which means LNA uses 4
+  * bit for CCK rates in report, not 3. Vendor driver logs a warning if
+  * it's 0, but handles the case.
+@@ -87,16 +32,8 @@ struct phy_status_8703b {
+ #define REG_CCK_TXSF2 0x0a24  /* CCK TX filter 2 */
+ #define REG_CCK_DBG 0x0a28  /* debug port */
+ #define REG_OFDM0_A_TX_AFE 0x0c84
+-#define REG_TXIQK_MATRIXB_LSB2_11N 0x0c9c
+-#define REG_OFDM0_TX_PSD_NOISE 0x0ce4  /* TX pseudo noise weighting */
+-#define REG_IQK_RDY 0x0e90  /* is != 0 when IQK is done */
+ 
+ /* RF registers */
+ #define RF_RCK1 0x1E
+ 
+-#define AGG_BURST_NUM 3
+-#define AGG_BURST_SIZE 0 /* 1K */
+-#define BIT_MASK_AGG_BURST_NUM (GENMASK(3, 2))
+-#define BIT_MASK_AGG_BURST_SIZE (GENMASK(5, 4))
+-
+ #endif /* __RTW8703B_H__ */
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw8723d.c b/drivers/net/wireless/realtek/rtw88/rtw8723d.c
+index 8715e0435..a2b3e7a2a 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw8723d.c
++++ b/drivers/net/wireless/realtek/rtw88/rtw8723d.c
+@@ -1459,6 +1459,11 @@ static const struct coex_table_para table_sant_8723d[] = {
+ 	{0x66556aaa, 0x6a5a6aaa}, /* case-30 */
+ 	{0xffffffff, 0x5aaa5aaa},
+ 	{0x56555555, 0x5a5a5aaa},
++	{0xdaffdaff, 0xdaffdaff},
++	{0xddffddff, 0xddffddff},
++	{0xe5555555, 0xe5555555}, /* case-35 */
++	{0xea5a5a5a, 0xea5a5a5a},
++	{0xea6a6a6a, 0xea6a6a6a},
+ };
+ 
+ /* Non-Shared-Antenna Coex Table */
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw8723x.c b/drivers/net/wireless/realtek/rtw88/rtw8723x.c
+index 3f3e9b0c4..97e6f6a62 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw8723x.c
++++ b/drivers/net/wireless/realtek/rtw88/rtw8723x.c
+@@ -356,7 +356,8 @@ static int __rtw8723x_mac_init(struct rtw_dev *rtwdev)
+ 	rtw_write32(rtwdev, REG_TCR, BIT_TCR_CFG);
+ 
+ 	rtw_write16(rtwdev, REG_RXFLTMAP0, WLAN_RX_FILTER0);
+-	rtw_write16(rtwdev, REG_RXFLTMAP1, WLAN_RX_FILTER1);
++	rtwdev->hal.rxfltmap1 = WLAN_RX_FILTER1;
++	rtw_write16(rtwdev, REG_RXFLTMAP1, rtwdev->hal.rxfltmap1);
+ 	rtw_write16(rtwdev, REG_RXFLTMAP2, WLAN_RX_FILTER2);
+ 	rtw_write32(rtwdev, REG_RCR, WLAN_RCR_CFG);
+ 
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw8723x.h b/drivers/net/wireless/realtek/rtw88/rtw8723x.h
+index 0fc70dfdf..e07b6ca99 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw8723x.h
++++ b/drivers/net/wireless/realtek/rtw88/rtw8723x.h
+@@ -162,6 +162,57 @@ struct rtw8723x_common {
+ 
+ extern const struct rtw8723x_common rtw8723x_common;
+ 
++struct phy_rx_agc_info {
++#ifdef __LITTLE_ENDIAN
++	u8 gain: 7;
++	u8 trsw: 1;
++#else
++	u8 trsw: 1;
++	u8 gain: 7;
++#endif
++} __packed;
++
++/* Receive PHY status layout, shared by the 8723x chips. */
++struct phy_status_8723x {
++	struct phy_rx_agc_info path_agc[2];
++	u8 ch_corr[2];
++	u8 cck_sig_qual_ofdm_pwdb_all;
++	/* for CCK: bits 0:4: VGA index, bits 5:7: LNA index (low) */
++	u8 cck_agc_rpt_ofdm_cfosho_a;
++	/* for CCK: bit 7 is high bit of LNA index if long report type */
++	u8 cck_rpt_b_ofdm_cfosho_b;
++	u8 reserved_1;
++	u8 noise_power_db_msb;
++	s8 path_cfotail[2];
++	u8 pcts_mask[2];
++	s8 stream_rxevm[2];
++	u8 path_rxsnr[2];
++	u8 noise_power_db_lsb;
++	u8 reserved_2[3];
++	u8 stream_csi[2];
++	u8 stream_target_csi[2];
++	s8 sig_evm;
++	u8 reserved_3;
++
++#ifdef __LITTLE_ENDIAN
++	u8 antsel_rx_keep_2: 1;
++	u8 sgi_en: 1;
++	u8 rxsc: 2;
++	u8 idle_long: 1;
++	u8 r_ant_train_en: 1;
++	u8 ant_sel_b: 1;
++	u8 ant_sel: 1;
++#else /* __BIG_ENDIAN */
++	u8 ant_sel: 1;
++	u8 ant_sel_b: 1;
++	u8 r_ant_train_en: 1;
++	u8 idle_long: 1;
++	u8 rxsc: 2;
++	u8 sgi_en: 1;
++	u8 antsel_rx_keep_2: 1;
++#endif
++} __packed;
++
+ #define PATH_IQK_RETRY	2
+ #define MAX_TOLERANCE	5
+ #define IQK_TX_X_ERR	0x142
+@@ -176,6 +227,11 @@ extern const struct rtw8723x_common rtw8723x_common;
+ 
+ #define WLAN_TXQ_RPT_EN		0x1F
+ 
++#define AGG_BURST_NUM		3
++#define AGG_BURST_SIZE		0 /* 1K */
++#define BIT_MASK_AGG_BURST_NUM	(GENMASK(3, 2))
++#define BIT_MASK_AGG_BURST_SIZE	(GENMASK(5, 4))
++
+ #define SPUR_THRES		0x16
+ #define DIS_3WIRE		0xccf000c0
+ #define EN_3WIRE		0xccc000c0
+@@ -201,6 +257,7 @@ extern const struct rtw8723x_common rtw8723x_common;
+ #define REG_LTECOEX_WRITE_DATA	0x07c4
+ #define REG_LTECOEX_READ_DATA	0x07c8
+ #define REG_PSDFN		0x0808
++#define REG_BB_PWR_SAV5_11N	0x0818
+ #define REG_BB_PWR_SAV1_11N	0x0874
+ #define REG_ANA_PARAM1		0x0880
+ #define REG_ANALOG_P4		0x088c
+@@ -261,6 +318,7 @@ extern const struct rtw8723x_common rtw8723x_common;
+ #define BIT_MASK_TXIQ_ELM_D	GENMASK(31, 22)
+ #define REG_TXIQK_MATRIXA_LSB2_11N	0x0c94
+ #define BIT_SET_TXIQ_ELM_C1(c)	(((c) & 0x000003C0) >> 6)
++#define REG_TXIQK_MATRIXB_LSB2_11N	0x0c9c
+ #define REG_RXIQK_MATRIX_LSB_11N	0x0ca0
+ #define BIT_MASK_RXIQ_S1_Y2	0xF0000000
+ #define BIT_SET_RXIQ_S1_Y2(y)	(((y) >> 6) & 0xF)
+@@ -276,6 +334,7 @@ extern const struct rtw8723x_common rtw8723x_common;
+ #define REG_RXIQ_AB_S0		0x0cd8
+ #define BIT_MASK_RXIQ_X_S0	0x000003FF
+ #define BIT_MASK_RXIQ_Y_S0	0x003FF000
++#define REG_OFDM0_TX_PSD_NOISE	0x0ce4	/* TX pseudo noise weighting */
+ #define REG_OFDM_FA_TYPE1_11N	0x0cf0
+ #define BIT_MASK_OFDM_FF_CNT	GENMASK(15, 0)
+ #define BIT_MASK_OFDM_SF_CNT	GENMASK(31, 16)
+@@ -315,6 +374,7 @@ extern const struct rtw8723x_common rtw8723x_common;
+ #define REG_RX_IQK_TONE_B	0x0e54
+ #define REG_TXIQK_PI_B		0x0e58
+ #define REG_RXIQK_PI_B		0x0e5c
++#define REG_IQK_RDY		0x0e90	/* is != 0 when IQK is done */
+ #define REG_IQK_RES_TX		0x0e94
+ #define BIT_MASK_RES_TX		GENMASK(25, 16)
+ #define REG_IQK_RES_TY		0x0e9c
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw8812a.c b/drivers/net/wireless/realtek/rtw88/rtw8812a.c
+index 2078eb6e3..781b66ccd 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw8812a.c
++++ b/drivers/net/wireless/realtek/rtw88/rtw8812a.c
+@@ -929,7 +929,7 @@ static const struct rtw_chip_ops rtw8812a_ops = {
+ 	.set_ampdu_factor	= NULL,
+ 	.false_alarm_statistics	= rtw88xxa_false_alarm_statistics,
+ 	.phy_calibration	= rtw8812a_phy_calibration,
+-	.cck_pd_set		= rtw88xxa_phy_cck_pd_set,
++	.cck_pd_set		= rtw_phy_cck_pd_set,
+ 	.pwr_track		= rtw8812a_pwr_track,
+ 	.config_bfee		= NULL,
+ 	.set_gid_table		= NULL,
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw8814a.c b/drivers/net/wireless/realtek/rtw88/rtw8814a.c
+index ca1079e12..fa02aa299 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw8814a.c
++++ b/drivers/net/wireless/realtek/rtw88/rtw8814a.c
+@@ -400,7 +400,8 @@ static int rtw8814a_mac_init(struct rtw_dev *rtwdev)
+ 	rtw_write16(rtwdev, REG_RETRY_LIMIT, 0x3030);
+ 
+ 	rtw_write16(rtwdev, REG_RXFLTMAP0, 0xffff);
+-	rtw_write16(rtwdev, REG_RXFLTMAP1, 0x0400);
++	rtwdev->hal.rxfltmap1 = 0x0400;
++	rtw_write16(rtwdev, REG_RXFLTMAP1, rtwdev->hal.rxfltmap1);
+ 	rtw_write16(rtwdev, REG_RXFLTMAP2, 0xffff);
+ 
+ 	rtw_write8(rtwdev, REG_MAX_AGGR_NUM, 0x36);
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw8821a.c b/drivers/net/wireless/realtek/rtw88/rtw8821a.c
+index 414b77eef..6096d3b8e 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw8821a.c
++++ b/drivers/net/wireless/realtek/rtw88/rtw8821a.c
+@@ -875,7 +875,7 @@ static const struct rtw_chip_ops rtw8821a_ops = {
+ 	.set_ampdu_factor	= NULL,
+ 	.false_alarm_statistics	= rtw88xxa_false_alarm_statistics,
+ 	.phy_calibration	= rtw8821a_phy_calibration,
+-	.cck_pd_set		= rtw88xxa_phy_cck_pd_set,
++	.cck_pd_set		= rtw_phy_cck_pd_set,
+ 	.pwr_track		= rtw8821a_pwr_track,
+ 	.config_bfee		= NULL,
+ 	.set_gid_table		= NULL,
+@@ -998,7 +998,12 @@ static const struct coex_table_para table_sant_8821a[] = {
+ 	{0x66556655, 0x66556655},
+ 	{0x66556aaa, 0x6a5a6aaa}, /* case-30 */
+ 	{0xffffffff, 0x5aaa5aaa},
+-	{0x56555555, 0x5a5a5aaa}
++	{0x56555555, 0x5a5a5aaa},
++	{0xdaffdaff, 0xdaffdaff},
++	{0xddffddff, 0xddffddff},
++	{0xe5555555, 0xe5555555}, /* case-35 */
++	{0xea5a5a5a, 0xea5a5a5a},
++	{0xea6a6a6a, 0xea6a6a6a},
+ };
+ 
+ /* Non-Shared-Antenna Coex Table */
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw8821c.c b/drivers/net/wireless/realtek/rtw88/rtw8821c.c
+index 2078b0675..ee689fa3d 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw8821c.c
++++ b/drivers/net/wireless/realtek/rtw88/rtw8821c.c
+@@ -248,7 +248,9 @@ static int rtw8821c_mac_init(struct rtw_dev *rtwdev)
+ 	rtw_write8_clr(rtwdev, REG_TX_PTCL_CTRL + 1, BIT_SIFS_BK_EN >> 8);
+ 
+ 	/* WMAC configuration */
+-	rtw_write32(rtwdev, REG_RXFLTMAP0, WLAN_RX_FILTER0);
++	rtw_write16(rtwdev, REG_RXFLTMAP0, WLAN_RX_FILTER0);
++	rtwdev->hal.rxfltmap1 = WLAN_RX_FILTER1;
++	rtw_write16(rtwdev, REG_RXFLTMAP1, rtwdev->hal.rxfltmap1);
+ 	rtw_write16(rtwdev, REG_RXFLTMAP2, WLAN_RX_FILTER2);
+ 	rtw_write32(rtwdev, REG_RCR, WLAN_RCR_CFG);
+ 	rtw_write8(rtwdev, REG_RX_PKT_LIMIT, WLAN_RXPKT_MAX_SZ_512);
+@@ -1727,7 +1729,12 @@ static const struct coex_table_para table_sant_8821c[] = {
+ 	{0x66556655, 0x66556655},
+ 	{0x66556aaa, 0x6a5a6aaa}, /* case-30 */
+ 	{0xffffffff, 0x5aaa5aaa},
+-	{0x56555555, 0x5a5a5aaa}
++	{0x56555555, 0x5a5a5aaa},
++	{0xdaffdaff, 0xdaffdaff},
++	{0xddffddff, 0xddffddff},
++	{0xe5555555, 0xe5555555}, /* case-35 */
++	{0xea5a5a5a, 0xea5a5a5a},
++	{0xea6a6a6a, 0xea6a6a6a},
+ };
+ 
+ /* Non-Shared-Antenna Coex Table */
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw8821c.h b/drivers/net/wireless/realtek/rtw88/rtw8821c.h
+index 954e93c80..ea85b7e73 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw8821c.h
++++ b/drivers/net/wireless/realtek/rtw88/rtw8821c.h
+@@ -139,7 +139,8 @@ extern const struct rtw_chip_info rtw8821c_hw_spec;
+ #define WLAN_DRV_EARLY_INT	0x04
+ #define WLAN_BCN_DMA_TIME	0x02
+ 
+-#define WLAN_RX_FILTER0		0x0FFFFFFF
++#define WLAN_RX_FILTER0		0xFFFF
++#define WLAN_RX_FILTER1		0x0FFF
+ #define WLAN_RX_FILTER2		0xFFFF
+ #define WLAN_RCR_CFG		0xE400220E
+ #define WLAN_RXPKT_MAX_SZ	12288
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw8822b.c b/drivers/net/wireless/realtek/rtw88/rtw8822b.c
+index 4d88cc2f4..a56c8befa 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw8822b.c
++++ b/drivers/net/wireless/realtek/rtw88/rtw8822b.c
+@@ -202,7 +202,8 @@ static void rtw8822b_phy_set_param(struct rtw_dev *rtwdev)
+ #define WLAN_DRV_EARLY_INT	0x04
+ #define WLAN_BCN_DMA_TIME	0x02
+ 
+-#define WLAN_RX_FILTER0		0x0FFFFFFF
++#define WLAN_RX_FILTER0		0xFFFF
++#define WLAN_RX_FILTER1		0x0FFF
+ #define WLAN_RX_FILTER2		0xFFFF
+ #define WLAN_RCR_CFG		0xE400220E
+ #define WLAN_RXPKT_MAX_SZ	12288
+@@ -273,7 +274,9 @@ static int rtw8822b_mac_init(struct rtw_dev *rtwdev)
+ 	rtw_write8(rtwdev, REG_BCNDMATIM, WLAN_BCN_DMA_TIME);
+ 	rtw_write8_clr(rtwdev, REG_TX_PTCL_CTRL + 1, BIT_SIFS_BK_EN >> 8);
+ 	/* WMAC configuration */
+-	rtw_write32(rtwdev, REG_RXFLTMAP0, WLAN_RX_FILTER0);
++	rtw_write16(rtwdev, REG_RXFLTMAP0, WLAN_RX_FILTER0);
++	rtwdev->hal.rxfltmap1 = WLAN_RX_FILTER1;
++	rtw_write16(rtwdev, REG_RXFLTMAP1, rtwdev->hal.rxfltmap1);
+ 	rtw_write16(rtwdev, REG_RXFLTMAP2, WLAN_RX_FILTER2);
+ 	rtw_write32(rtwdev, REG_RCR, WLAN_RCR_CFG);
+ 	rtw_write8(rtwdev, REG_RX_PKT_LIMIT, WLAN_RXPKT_MAX_SZ_512);
+@@ -896,7 +899,7 @@ static void query_phy_status_page1(struct rtw_dev *rtwdev, u8 *phy_status,
+ 	pkt_stat->cfo_tail[RF_PATH_A] = GET_PHY_STAT_P1_CFO_TAIL_A(phy_status);
+ 	pkt_stat->cfo_tail[RF_PATH_B] = GET_PHY_STAT_P1_CFO_TAIL_B(phy_status);
+ 
+-	for (path = 0; path <= rtwdev->hal.rf_path_num; path++) {
++	for (path = 0; path < rtwdev->hal.rf_path_num; path++) {
+ 		rssi = rtw_phy_rf_power_2_rssi(&pkt_stat->rx_power[path], 1);
+ 		dm_info->rssi[path] = rssi;
+ 		dm_info->rx_snr[path] = pkt_stat->rx_snr[path] >> 1;
+@@ -2217,6 +2220,11 @@ static const struct coex_table_para table_sant_8822b[] = {
+ 	{0x66556aaa, 0x6a5a6aaa}, /* case-30 */
+ 	{0xffffffff, 0x5aaa5aaa},
+ 	{0x56555555, 0x5a5a5aaa},
++	{0xdaffdaff, 0xdaffdaff},
++	{0xddffddff, 0xddffddff},
++	{0xe5555555, 0xe5555555}, /* case-35 */
++	{0xea5a5a5a, 0xea5a5a5a},
++	{0xea6a6a6a, 0xea6a6a6a},
+ };
+ 
+ /* Non-Shared-Antenna Coex Table */
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw8822bu.c b/drivers/net/wireless/realtek/rtw88/rtw8822bu.c
+index 44e28e583..2769b86ce 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw8822bu.c
++++ b/drivers/net/wireless/realtek/rtw88/rtw8822bu.c
+@@ -79,6 +79,8 @@ static const struct usb_device_id rtw_8822bu_id_table[] = {
+ 	  .driver_info = (kernel_ulong_t)&(rtw8822b_hw_spec) }, /* D-Link DWA-T185 rev. A1 */
+ 	{ USB_DEVICE_AND_INTERFACE_INFO(0x0411, 0x03d1, 0xff, 0xff, 0xff),
+ 	  .driver_info = (kernel_ulong_t)&(rtw8822b_hw_spec) }, /* BUFFALO WI-U2-866DM */
++	{ USB_DEVICE_AND_INTERFACE_INFO(0x0411, 0x03d0, 0xff, 0xff, 0xff),
++	  .driver_info = (kernel_ulong_t)&(rtw8822b_hw_spec) }, /* BUFFALO WI-U3-866DHP */
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(usb, rtw_8822bu_id_table);
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw8822c.c b/drivers/net/wireless/realtek/rtw88/rtw8822c.c
+index 28c121cf1..32d9709f2 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw8822c.c
++++ b/drivers/net/wireless/realtek/rtw88/rtw8822c.c
+@@ -1942,7 +1942,8 @@ static void rtw8822c_phy_set_param(struct rtw_dev *rtwdev)
+ #define WLAN_EDCA_BE_PARAM	0x005EA42B
+ #define WLAN_EDCA_BK_PARAM	0x0000A44F
+ 
+-#define WLAN_RX_FILTER0		0xFFFFFFFF
++#define WLAN_RX_FILTER0		0xFFFF
++#define WLAN_RX_FILTER1		0xFFFF
+ #define WLAN_RX_FILTER2		0xFFFF
+ #define WLAN_RCR_CFG		0xE400220E
+ #define WLAN_RXPKT_MAX_SZ	12288
+@@ -2093,7 +2094,9 @@ static int rtw8822c_mac_init(struct rtw_dev *rtwdev)
+ 	rtw_write16(rtwdev, REG_EIFS, WLAN_EIFS_DUR_TUNE);
+ 	rtw_write8(rtwdev, REG_NAV_CTRL + 2, WLAN_NAV_MAX);
+ 	rtw_write8(rtwdev, REG_WMAC_TRXPTCL_CTL_H  + 2, WLAN_BAR_ACK_TYPE);
+-	rtw_write32(rtwdev, REG_RXFLTMAP0, WLAN_RX_FILTER0);
++	rtw_write16(rtwdev, REG_RXFLTMAP0, WLAN_RX_FILTER0);
++	rtwdev->hal.rxfltmap1 = WLAN_RX_FILTER1;
++	rtw_write16(rtwdev, REG_RXFLTMAP1, rtwdev->hal.rxfltmap1);
+ 	rtw_write16(rtwdev, REG_RXFLTMAP2, WLAN_RX_FILTER2);
+ 	rtw_write32(rtwdev, REG_RCR, WLAN_RCR_CFG);
+ 	rtw_write8(rtwdev, REG_RX_PKT_LIMIT, WLAN_RXPKT_MAX_SZ_512);
+@@ -2584,7 +2587,7 @@ static void query_phy_status_page0(struct rtw_dev *rtwdev, u8 *phy_status,
+ 	pkt_stat->rx_power[RF_PATH_A] = rx_power[RF_PATH_A];
+ 	pkt_stat->rx_power[RF_PATH_B] = rx_power[RF_PATH_B];
+ 
+-	for (path = 0; path <= rtwdev->hal.rf_path_num; path++) {
++	for (path = 0; path < rtwdev->hal.rf_path_num; path++) {
+ 		rssi = rtw_phy_rf_power_2_rssi(&pkt_stat->rx_power[path], 1);
+ 		dm_info->rssi[path] = rssi;
+ 	}
+@@ -2644,7 +2647,7 @@ static void query_phy_status_page1(struct rtw_dev *rtwdev, u8 *phy_status,
+ 	pkt_stat->cfo_tail[RF_PATH_A] = GET_PHY_STAT_P1_CFO_TAIL_A(phy_status);
+ 	pkt_stat->cfo_tail[RF_PATH_B] = GET_PHY_STAT_P1_CFO_TAIL_B(phy_status);
+ 
+-	for (path = 0; path <= rtwdev->hal.rf_path_num; path++) {
++	for (path = 0; path < rtwdev->hal.rf_path_num; path++) {
+ 		rssi = rtw_phy_rf_power_2_rssi(&pkt_stat->rx_power[path], 1);
+ 		dm_info->rssi[path] = rssi;
+ 		if (path == RF_PATH_A) {
+@@ -3405,7 +3408,7 @@ static u8 rtw8822c_dpk_one_shot(struct rtw_dev *rtwdev, u8 path, u8 action)
+ 		rtw_write32_mask(rtwdev, REG_DPD_CTL0, BIT(12), 0x1);
+ 		rtw_write32_mask(rtwdev, REG_DPD_CTL0, BIT(12), 0x0);
+ 		rtw_write32_mask(rtwdev, REG_RXSRAM_CTL, BIT_RPT_SEL, 0x0);
+-		msleep(10);
++		fsleep(10000);
+ 		if (!check_hw_ready(rtwdev, REG_STAT_RPT, BIT(31), 0x1)) {
+ 			result = 1;
+ 			rtw_dbg(rtwdev, RTW_DBG_RFK, "[DPK] one-shot over 20ms\n");
+@@ -3418,7 +3421,7 @@ static u8 rtw8822c_dpk_one_shot(struct rtw_dev *rtwdev, u8 path, u8 action)
+ 		dpk_cmd = rtw8822c_dpk_get_cmd(rtwdev, action, path);
+ 		rtw_write32(rtwdev, REG_NCTL0, dpk_cmd);
+ 		rtw_write32(rtwdev, REG_NCTL0, dpk_cmd + 1);
+-		msleep(10);
++		fsleep(10000);
+ 		if (!check_hw_ready(rtwdev, 0x2d9c, 0xff, 0x55)) {
+ 			result = 1;
+ 			rtw_dbg(rtwdev, RTW_DBG_RFK, "[DPK] one-shot over 20ms\n");
+@@ -5035,6 +5038,9 @@ static const struct coex_table_para table_sant_8822c[] = {
+ 	{0x56555555, 0x5a5a5aaa},
+ 	{0xdaffdaff, 0xdaffdaff},
+ 	{0xddffddff, 0xddffddff},
++	{0xe5555555, 0xe5555555}, /* case-35 */
++	{0xea5a5a5a, 0xea5a5a5a},
++	{0xea6a6a6a, 0xea6a6a6a},
+ };
+ 
+ /* Non-Shared-Antenna Coex Table */
+@@ -5401,7 +5407,7 @@ const struct rtw_chip_info rtw8822c_hw_spec = {
+ 	.max_sched_scan_ssids = 4,
+ #endif
+ 	.max_scan_ie_len = (RTW_PROBE_PG_CNT - 1) * TX_PAGE_SIZE,
+-	.coex_para_ver = 0x22020720,
++	.coex_para_ver = 0x26020420,
+ 	.bt_desired_ver = 0x20,
+ 	.scbd_support = true,
+ 	.new_scbd10_def = true,
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw88xxa.c b/drivers/net/wireless/realtek/rtw88/rtw88xxa.c
+index 0fa943271..c298fa0fb 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw88xxa.c
++++ b/drivers/net/wireless/realtek/rtw88/rtw88xxa.c
+@@ -512,7 +512,8 @@ static int rtw88xxau_init_queue_priority(struct rtw_dev *rtwdev)
+ static void rtw88xxa_init_wmac_setting(struct rtw_dev *rtwdev)
+ {
+ 	rtw_write16(rtwdev, REG_RXFLTMAP0, 0xffff);
+-	rtw_write16(rtwdev, REG_RXFLTMAP1, 0x0400);
++	rtwdev->hal.rxfltmap1 = 0x0400;
++	rtw_write16(rtwdev, REG_RXFLTMAP1, rtwdev->hal.rxfltmap1);
+ 	rtw_write16(rtwdev, REG_RXFLTMAP2, 0xffff);
+ 
+ 	rtw_write32(rtwdev, REG_MAR, 0xffffffff);
+@@ -1946,44 +1947,6 @@ void rtw88xxa_phy_pwrtrack(struct rtw_dev *rtwdev,
+ }
+ EXPORT_SYMBOL(rtw88xxa_phy_pwrtrack);
+ 
+-void rtw88xxa_phy_cck_pd_set(struct rtw_dev *rtwdev, u8 new_lvl)
+-{
+-	static const u8 pd[CCK_PD_LV_MAX] = {0x40, 0x83, 0xcd, 0xdd, 0xed};
+-	struct rtw_dm_info *dm_info = &rtwdev->dm_info;
+-
+-	/* Override rtw_phy_cck_pd_lv_link(). It implements something
+-	 * like type 2/3/4. We need type 1 here.
+-	 */
+-	if (rtw_is_assoc(rtwdev)) {
+-		if (dm_info->min_rssi > 60) {
+-			new_lvl = CCK_PD_LV3;
+-		} else if (dm_info->min_rssi > 35) {
+-			new_lvl = CCK_PD_LV2;
+-		} else if (dm_info->min_rssi > 20) {
+-			if (dm_info->cck_fa_avg > 500)
+-				new_lvl = CCK_PD_LV2;
+-			else if (dm_info->cck_fa_avg < 250)
+-				new_lvl = CCK_PD_LV1;
+-			else
+-				return;
+-		} else {
+-			new_lvl = CCK_PD_LV1;
+-		}
+-	}
+-
+-	rtw_dbg(rtwdev, RTW_DBG_PHY, "lv: (%d) -> (%d)\n",
+-		dm_info->cck_pd_lv[RTW_CHANNEL_WIDTH_20][RF_PATH_A], new_lvl);
+-
+-	if (dm_info->cck_pd_lv[RTW_CHANNEL_WIDTH_20][RF_PATH_A] == new_lvl)
+-		return;
+-
+-	dm_info->cck_fa_avg = CCK_FA_AVG_RESET;
+-	dm_info->cck_pd_lv[RTW_CHANNEL_WIDTH_20][RF_PATH_A] = new_lvl;
+-
+-	rtw_write8(rtwdev, REG_CCK_PD_TH, pd[new_lvl]);
+-}
+-EXPORT_SYMBOL(rtw88xxa_phy_cck_pd_set);
+-
+ MODULE_AUTHOR("Realtek Corporation");
+ MODULE_DESCRIPTION("Realtek 802.11ac wireless 8821a/8811a/8812a common code");
+ MODULE_LICENSE("Dual BSD/GPL");
+diff --git a/drivers/net/wireless/realtek/rtw88/rtw88xxa.h b/drivers/net/wireless/realtek/rtw88/rtw88xxa.h
+index 09a45c1a4..d9c8db589 100644
+--- a/drivers/net/wireless/realtek/rtw88/rtw88xxa.h
++++ b/drivers/net/wireless/realtek/rtw88/rtw88xxa.h
+@@ -170,6 +170,5 @@ bool rtw88xxa_iqk_finish(int average, int threshold,
+ void rtw88xxa_phy_pwrtrack(struct rtw_dev *rtwdev,
+ 			   void (*do_lck)(struct rtw_dev *rtwdev),
+ 			   void (*do_iqk)(struct rtw_dev *rtwdev));
+-void rtw88xxa_phy_cck_pd_set(struct rtw_dev *rtwdev, u8 new_lvl);
+ 
+ #endif
+diff --git a/drivers/net/wireless/realtek/rtw88/rx.c b/drivers/net/wireless/realtek/rtw88/rx.c
+index 8b0afaaff..fde21c840 100644
+--- a/drivers/net/wireless/realtek/rtw88/rx.c
++++ b/drivers/net/wireless/realtek/rtw88/rx.c
+@@ -3,6 +3,7 @@
+  */
+ 
+ #include "main.h"
++#include "mac.h"
+ #include "rx.h"
+ #include "ps.h"
+ #include "debug.h"
+@@ -252,18 +253,20 @@ static void rtw_rx_fill_rx_status(struct rtw_dev *rtwdev,
+ 
+ 	rtw_rx_addr_match(rtwdev, pkt_stat, hdr);
+ 
+-	/* Rtl8723cs driver checks for size < 14 or size > 8192 and
+-	 * simply drops the packet.
++	/*
++	 * Rtl8723cs and rtl8723bs drivers check for size < 14 or size > 8192
++	 * and simply drop the packet.
+ 	 */
+-	if (rtwdev->chip->id == RTW_CHIP_TYPE_8703B && pkt_stat->pkt_len == 0) {
++	if (pkt_stat->pkt_len == 0 &&
++	    (rtwdev->chip->id == RTW_CHIP_TYPE_8703B || rtw_is_8723bs(rtwdev))) {
+ 		rx_status->flag |= RX_FLAG_NO_PSDU;
+ 		rtw_dbg(rtwdev, RTW_DBG_RX, "zero length packet");
+ 	}
+ }
+ 
+-void rtw_rx_query_rx_desc(struct rtw_dev *rtwdev, void *rx_desc8,
+-			  struct rtw_rx_pkt_stat *pkt_stat,
+-			  struct ieee80211_rx_status *rx_status)
++int rtw_rx_query_rx_desc(struct rtw_dev *rtwdev, void *rx_desc8,
++			 struct rtw_rx_pkt_stat *pkt_stat,
++			 struct ieee80211_rx_status *rx_status)
+ {
+ 	u32 desc_sz = rtwdev->chip->rx_pkt_desc_sz;
+ 	struct rtw_rx_desc *rx_desc = rx_desc8;
+@@ -295,12 +298,28 @@ void rtw_rx_query_rx_desc(struct rtw_dev *rtwdev, void *rx_desc8,
+ 
+ 	pkt_stat->tsf_low = le32_get_bits(rx_desc->w5, RTW_RX_DESC_W5_TSFL);
+ 
++	if (unlikely(pkt_stat->rate >= DESC_RATE_MAX))
++		return -EINVAL;
++
++	if (unlikely(pkt_stat->drv_info_sz &&
++		     pkt_stat->drv_info_sz != PHY_STATUS_SIZE))
++		return -EINVAL;
++
++	if (unlikely(pkt_stat->phy_status && !pkt_stat->drv_info_sz))
++		return -EINVAL;
++
++	if (unlikely(pkt_stat->pkt_len > IEEE80211_MAX_MPDU_LEN_VHT_11454))
++		return -EINVAL;
++
+ 	/* drv_info_sz is in unit of 8-bytes */
+ 	pkt_stat->drv_info_sz *= 8;
+ 
+ 	/* c2h cmd pkt's rx/phy status is not interested */
+ 	if (pkt_stat->is_c2h)
+-		return;
++		return 0;
++
++	if (unlikely(pkt_stat->pkt_len <= FCS_LEN))
++		return -EINVAL;
+ 
+ 	phy_status = rx_desc8 + desc_sz + pkt_stat->shift;
+ 	hdr = phy_status + pkt_stat->drv_info_sz;
+@@ -310,5 +329,7 @@ void rtw_rx_query_rx_desc(struct rtw_dev *rtwdev, void *rx_desc8,
+ 		rtwdev->chip->ops->query_phy_status(rtwdev, phy_status, pkt_stat);
+ 
+ 	rtw_rx_fill_rx_status(rtwdev, pkt_stat, hdr, rx_status);
++
++	return 0;
+ }
+ EXPORT_SYMBOL(rtw_rx_query_rx_desc);
+diff --git a/drivers/net/wireless/realtek/rtw88/rx.h b/drivers/net/wireless/realtek/rtw88/rx.h
+index 6b7dee245..74359f641 100644
+--- a/drivers/net/wireless/realtek/rtw88/rx.h
++++ b/drivers/net/wireless/realtek/rtw88/rx.h
+@@ -45,9 +45,9 @@ struct rtw_rx_desc {
+ 
+ void rtw_rx_stats(struct rtw_dev *rtwdev, struct ieee80211_vif *vif,
+ 		  struct sk_buff *skb);
+-void rtw_rx_query_rx_desc(struct rtw_dev *rtwdev, void *rx_desc8,
+-			  struct rtw_rx_pkt_stat *pkt_stat,
+-			  struct ieee80211_rx_status *rx_status);
++int rtw_rx_query_rx_desc(struct rtw_dev *rtwdev, void *rx_desc8,
++			 struct rtw_rx_pkt_stat *pkt_stat,
++			 struct ieee80211_rx_status *rx_status);
+ void rtw_update_rx_freq_from_ie(struct rtw_dev *rtwdev, struct sk_buff *skb,
+ 				struct ieee80211_rx_status *rx_status,
+ 				struct rtw_rx_pkt_stat *pkt_stat);
+diff --git a/drivers/net/wireless/realtek/rtw88/tx.c b/drivers/net/wireless/realtek/rtw88/tx.c
+index 2ab440cb2..701ed7c4f 100644
+--- a/drivers/net/wireless/realtek/rtw88/tx.c
++++ b/drivers/net/wireless/realtek/rtw88/tx.c
+@@ -196,6 +196,7 @@ void rtw_tx_report_purge_timer(struct timer_list *t)
+ void rtw_tx_report_enqueue(struct rtw_dev *rtwdev, struct sk_buff *skb, u8 sn)
+ {
+ 	struct rtw_tx_report *tx_report = &rtwdev->tx_report;
++	unsigned long timeout;
+ 	unsigned long flags;
+ 	u8 *drv_data;
+ 
+@@ -207,7 +208,12 @@ void rtw_tx_report_enqueue(struct rtw_dev *rtwdev, struct sk_buff *skb, u8 sn)
+ 	__skb_queue_tail(&tx_report->queue, skb);
+ 	spin_unlock_irqrestore(&tx_report->q_lock, flags);
+ 
+-	mod_timer(&tx_report->purge_timer, jiffies + RTW_TX_PROBE_TIMEOUT);
++	if (rtwdev->hci.type == RTW_HCI_TYPE_PCIE)
++		timeout = RTW_TX_PROBE_TIMEOUT_SHORT;
++	else
++		timeout = RTW_TX_PROBE_TIMEOUT_LONG;
++
++	mod_timer(&tx_report->purge_timer, jiffies + timeout);
+ }
+ EXPORT_SYMBOL(rtw_tx_report_enqueue);
+ 
+@@ -421,7 +427,7 @@ void rtw_tx_pkt_info_update(struct rtw_dev *rtwdev,
+ 		pkt_info->mac_id = rtwvif->mac_id;
+ 	}
+ 
+-	if (ieee80211_is_mgmt(fc) || ieee80211_is_nullfunc(fc))
++	if (ieee80211_is_mgmt(fc) || ieee80211_is_any_nullfunc(fc))
+ 		rtw_tx_mgmt_pkt_info_update(rtwdev, pkt_info, sta, skb);
+ 	else if (ieee80211_is_data(fc))
+ 		rtw_tx_data_pkt_info_update(rtwdev, pkt_info, sta, skb);
+@@ -614,36 +620,25 @@ static int rtw_txq_push_skb(struct rtw_dev *rtwdev,
+ 	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
+ 	if (ret) {
+ 		rtw_err(rtwdev, "failed to write TX skb to HCI\n");
++		ieee80211_free_txskb(rtwdev->hw, skb);
+ 		return ret;
+ 	}
+ 	return 0;
+ }
+ 
+-static struct sk_buff *rtw_txq_dequeue(struct rtw_dev *rtwdev,
+-				       struct rtw_txq *rtwtxq)
+-{
+-	struct ieee80211_txq *txq = rtwtxq_to_txq(rtwtxq);
+-	struct sk_buff *skb;
+-
+-	skb = ieee80211_tx_dequeue(rtwdev->hw, txq);
+-	if (!skb)
+-		return NULL;
+-
+-	return skb;
+-}
+-
+ static void rtw_txq_push(struct rtw_dev *rtwdev,
+ 			 struct rtw_txq *rtwtxq,
+ 			 unsigned long frames)
+ {
++	struct ieee80211_txq *txq = rtwtxq_to_txq(rtwtxq);
+ 	struct sk_buff *skb;
++	unsigned long i;
+ 	int ret;
+-	int i;
+ 
+ 	rcu_read_lock();
+ 
+ 	for (i = 0; i < frames; i++) {
+-		skb = rtw_txq_dequeue(rtwdev, rtwtxq);
++		skb = ieee80211_tx_dequeue(rtwdev->hw, txq);
+ 		if (!skb)
+ 			break;
+ 
+diff --git a/drivers/net/wireless/realtek/rtw88/tx.h b/drivers/net/wireless/realtek/rtw88/tx.h
+index d34cdeca1..168f48e87 100644
+--- a/drivers/net/wireless/realtek/rtw88/tx.h
++++ b/drivers/net/wireless/realtek/rtw88/tx.h
+@@ -7,7 +7,8 @@
+ 
+ #define RTK_TX_MAX_AGG_NUM_MASK		0x1f
+ 
+-#define RTW_TX_PROBE_TIMEOUT		msecs_to_jiffies(500)
++#define RTW_TX_PROBE_TIMEOUT_SHORT	msecs_to_jiffies(500)
++#define RTW_TX_PROBE_TIMEOUT_LONG	msecs_to_jiffies(2500)
+ 
+ struct rtw_tx_desc {
+ 	__le32 w0;
+diff --git a/drivers/net/wireless/realtek/rtw88/usb.c b/drivers/net/wireless/realtek/rtw88/usb.c
+index 6e841a11c..715a2ce34 100644
+--- a/drivers/net/wireless/realtek/rtw88/usb.c
++++ b/drivers/net/wireless/realtek/rtw88/usb.c
+@@ -2,9 +2,11 @@
+ /* Copyright(c) 2018-2019  Realtek Corporation
+  */
+ 
++#include <linux/ip.h>
+ #include <linux/module.h>
+-#include <linux/usb.h>
+ #include <linux/mutex.h>
++#include <linux/udp.h>
++#include <linux/usb.h>
+ #include "main.h"
+ #include "debug.h"
+ #include "mac.h"
+@@ -64,7 +66,8 @@ static void rtw_usb_reg_sec(struct rtw_dev *rtwdev, u32 addr, __le32 *data)
+ 				 RTW_USB_CMD_REQ, RTW_USB_CMD_WRITE,
+ 				 t_reg, 0, data, t_len, 500);
+ 
+-	if (status != t_len && status != -ENODEV)
++	if (status != t_len && status != -ENODEV &&
++	    !test_bit(RTW_FLAG_SWITCHING_USB_MODE, rtwdev->flags))
+ 		rtw_err(rtwdev, "%s: reg 0x%x, usb write %u fail, status: %d\n",
+ 			__func__, t_reg, t_len, status);
+ }
+@@ -90,7 +93,9 @@ static u32 rtw_usb_read(struct rtw_dev *rtwdev, u32 addr, u16 len)
+ 	ret = usb_control_msg(udev, usb_rcvctrlpipe(udev, 0),
+ 			      RTW_USB_CMD_REQ, RTW_USB_CMD_READ, addr,
+ 			      RTW_USB_VENQT_CMD_IDX, data, len, 1000);
+-	if (ret < 0 && ret != -ENODEV && count++ < 4)
++	if (ret < 0 && ret != -ENODEV &&
++	    !test_bit(RTW_FLAG_SWITCHING_USB_MODE, rtwdev->flags) &&
++	    count++ < 4)
+ 		rtw_err(rtwdev, "read register 0x%x failed with %d\n",
+ 			addr, ret);
+ 
+@@ -140,7 +145,9 @@ static void rtw_usb_write(struct rtw_dev *rtwdev, u32 addr, u32 val, int len)
+ 	ret = usb_control_msg(udev, usb_sndctrlpipe(udev, 0),
+ 			      RTW_USB_CMD_REQ, RTW_USB_CMD_WRITE,
+ 			      addr, 0, data, len, 500);
+-	if (ret < 0 && ret != -ENODEV && count++ < 4)
++	if (ret < 0 && ret != -ENODEV &&
++	    !test_bit(RTW_FLAG_SWITCHING_USB_MODE, rtwdev->flags) &&
++	    count++ < 4)
+ 		rtw_err(rtwdev, "write register 0x%x failed with %d\n",
+ 			addr, ret);
+ 
+@@ -399,11 +406,12 @@ static bool rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb, struct sk_buff_head *list
+ 	int agg_num = 0;
+ 	unsigned int align_next = 0;
+ 	u8 qsel;
++	int ret;
+ 
+ 	if (skb_queue_empty(list))
+ 		return false;
+ 
+-	txcb = kmalloc(sizeof(*txcb), GFP_ATOMIC);
++	txcb = kmalloc_obj(*txcb, GFP_ATOMIC);
+ 	if (!txcb)
+ 		return false;
+ 
+@@ -456,7 +464,13 @@ static bool rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb, struct sk_buff_head *list
+ 	tx_desc = (struct rtw_tx_desc *)skb_head->data;
+ 	qsel = le32_get_bits(tx_desc->w1, RTW_TX_DESC_W1_QSEL);
+ 
+-	rtw_usb_write_port(rtwdev, qsel, skb_head, rtw_usb_write_port_tx_complete, txcb);
++	ret = rtw_usb_write_port(rtwdev, qsel, skb_head,
++				 rtw_usb_write_port_tx_complete, txcb);
++	if (ret) {
++		ieee80211_purge_tx_queue(rtwdev->hw, &txcb->tx_ack_queue);
++		kfree(txcb);
++		return false;
++	}
+ 
+ 	return true;
+ }
+@@ -518,8 +532,10 @@ static int rtw_usb_write_data(struct rtw_dev *rtwdev,
+ 
+ 	ret = rtw_usb_write_port(rtwdev, qsel, skb,
+ 				 rtw_usb_write_port_complete, skb);
+-	if (unlikely(ret))
++	if (unlikely(ret)) {
+ 		rtw_err(rtwdev, "failed to do USB write, ret=%d\n", ret);
++		dev_kfree_skb_any(skb);
++	}
+ 
+ 	return ret;
+ }
+@@ -548,9 +564,61 @@ static int rtw_usb_write_data_h2c(struct rtw_dev *rtwdev, u8 *buf, u32 size)
+ 	return rtw_usb_write_data(rtwdev, &pkt_info, buf);
+ }
+ 
+-static u8 rtw_usb_tx_queue_mapping_to_qsel(struct sk_buff *skb)
++static bool rtw_usb_bmc_needs_dtim(struct sk_buff *skb)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct udphdr *udphdr;
++
++	if (info->control.flags & IEEE80211_TX_CTRL_PORT_CTRL_PROTO)
++		return true;
++
++	if (skb->protocol == htons(ETH_P_ARP))
++		return true;
++
++	if (skb->protocol == htons(ETH_P_IP) &&
++	    ip_hdr(skb)->protocol == IPPROTO_UDP) {
++		udphdr = udp_hdr(skb);
++
++		return udphdr->dest == htons(67) || udphdr->dest == htons(68);
++	}
++
++	return false;
++}
++
++#define RTW_USB_HIQ_REFILL_INTERVAL	(HZ / 10)	/* one unit of budget per 100 ms */
++#define RTW_USB_HIQ_BUDGET_MAX		16
++
++static bool rtw_usb_hiq_take_budget(struct rtw_usb *rtwusb)
++{
++	unsigned long flags, elapsed, add;
++	bool ok;
++
++	spin_lock_irqsave(&rtwusb->hiq_lock, flags);
++
++	elapsed = jiffies - rtwusb->hiq_refill;
++	add = elapsed / RTW_USB_HIQ_REFILL_INTERVAL;
++	if (add) {
++		rtwusb->hiq_budget = min_t(unsigned long, rtwusb->hiq_budget + add,
++					   RTW_USB_HIQ_BUDGET_MAX);
++
++		/* keep the unfinished part of the interval for the next unit */
++		rtwusb->hiq_refill = jiffies - elapsed % RTW_USB_HIQ_REFILL_INTERVAL;
++	}
++
++	ok = rtwusb->hiq_budget > 0;
++	if (ok)
++		rtwusb->hiq_budget--;
++
++	spin_unlock_irqrestore(&rtwusb->hiq_lock, flags);
++
++	return ok;
++}
++
++static u8 rtw_usb_tx_queue_mapping_to_qsel(struct rtw_usb *rtwusb,
++					   struct sk_buff *skb)
+ {
+ 	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+ 	__le16 fc = hdr->frame_control;
+ 	u8 qsel;
+ 
+@@ -558,7 +626,9 @@ static u8 rtw_usb_tx_queue_mapping_to_qsel(struct sk_buff *skb)
+ 		qsel = TX_DESC_QSEL_MGMT;
+ 	else if (is_broadcast_ether_addr(hdr->addr1) ||
+ 		 is_multicast_ether_addr(hdr->addr1))
+-		qsel = TX_DESC_QSEL_HIGH;
++		qsel = (info->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM) &&
++		       rtw_usb_bmc_needs_dtim(skb) && rtw_usb_hiq_take_budget(rtwusb) ?
++		       TX_DESC_QSEL_HIGH : skb->priority;
+ 	else if (skb_get_queue_mapping(skb) <= IEEE80211_AC_BK)
+ 		qsel = skb->priority;
+ 	else
+@@ -577,7 +647,7 @@ static int rtw_usb_tx_write(struct rtw_dev *rtwdev,
+ 	u8 *pkt_desc;
+ 	int ep;
+ 
+-	pkt_info->qsel = rtw_usb_tx_queue_mapping_to_qsel(skb);
++	pkt_info->qsel = rtw_usb_tx_queue_mapping_to_qsel(rtwusb, skb);
+ 	pkt_desc = skb_push(skb, chip->tx_pkt_desc_sz);
+ 	memset(pkt_desc, 0, chip->tx_pkt_desc_sz);
+ 	ep = qsel_to_ep(rtwusb, pkt_info->qsel);
+@@ -610,8 +680,8 @@ static void rtw_usb_rx_handler(struct work_struct *work)
+ 	u32 max_skb_len = pkt_desc_sz + PHY_STATUS_SIZE * 8 +
+ 			  IEEE80211_MAX_MPDU_LEN_VHT_11454;
+ 	u32 pkt_offset, next_pkt, skb_len;
++	int limit, ret;
+ 	u8 *rx_desc;
+-	int limit;
+ 
+ 	for (limit = 0; limit < 200; limit++) {
+ 		rx_skb = skb_dequeue(&rtwusb->rx_queue);
+@@ -627,8 +697,11 @@ static void rtw_usb_rx_handler(struct work_struct *work)
+ 		rx_desc = rx_skb->data;
+ 
+ 		do {
+-			rtw_rx_query_rx_desc(rtwdev, rx_desc, &pkt_stat,
+-					     &rx_status);
++			ret = rtw_rx_query_rx_desc(rtwdev, rx_desc,
++						   &pkt_stat, &rx_status);
++			if (ret)
++				break;
++
+ 			pkt_offset = pkt_desc_sz + pkt_stat.drv_info_sz +
+ 				     pkt_stat.shift;
+ 
+@@ -965,7 +1038,8 @@ static int rtw_usb_init_rx(struct rtw_dev *rtwdev)
+ 	struct sk_buff *rx_skb;
+ 	int i;
+ 
+-	rtwusb->rxwq = alloc_workqueue("rtw88_usb: rx wq", WQ_BH, 0);
++	rtwusb->rxwq = alloc_workqueue("rtw88_usb: rx wq", WQ_BH | WQ_PERCPU,
++				       0);
+ 	if (!rtwusb->rxwq) {
+ 		rtw_err(rtwdev, "failed to create RX work queue\n");
+ 		return -ENOMEM;
+@@ -1014,6 +1088,10 @@ static int rtw_usb_init_tx(struct rtw_dev *rtwdev)
+ 	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
+ 	int i;
+ 
++	spin_lock_init(&rtwusb->hiq_lock);
++	rtwusb->hiq_budget = RTW_USB_HIQ_BUDGET_MAX;
++	rtwusb->hiq_refill = jiffies;
++
+ 	rtwusb->txwq = create_singlethread_workqueue("rtw88_usb: tx wq");
+ 	if (!rtwusb->txwq) {
+ 		rtw_err(rtwdev, "failed to create TX work queue\n");
+@@ -1160,6 +1238,7 @@ static bool rtw_usb3_chip_new(u8 chip_id)
+ static int rtw_usb_switch_mode(struct rtw_dev *rtwdev)
+ {
+ 	u8 id = rtwdev->chip->id;
++	int ret;
+ 
+ 	if (!rtw_usb3_chip_new(id) && !rtw_usb3_chip_old(id))
+ 		return 0;
+@@ -1176,10 +1255,16 @@ static int rtw_usb_switch_mode(struct rtw_dev *rtwdev)
+ 		return 0;
+ 	}
+ 
++	set_bit(RTW_FLAG_SWITCHING_USB_MODE, rtwdev->flags);
++
+ 	if (rtw_usb3_chip_old(id))
+-		return rtw_usb_switch_mode_old(rtwdev);
++		ret = rtw_usb_switch_mode_old(rtwdev);
+ 	else
+-		return rtw_usb_switch_mode_new(rtwdev);
++		ret = rtw_usb_switch_mode_new(rtwdev);
++
++	clear_bit(RTW_FLAG_SWITCHING_USB_MODE, rtwdev->flags);
++
++	return ret;
+ }
+ 
+ #define USB_REG_PAGE	0xf4
+diff --git a/drivers/net/wireless/realtek/rtw88/usb.h b/drivers/net/wireless/realtek/rtw88/usb.h
+index 9b695b688..94ff21dd0 100644
+--- a/drivers/net/wireless/realtek/rtw88/usb.h
++++ b/drivers/net/wireless/realtek/rtw88/usb.h
+@@ -75,6 +75,11 @@ struct rtw_usb {
+ 	u8 out_ep[RTW_USB_EP_MAX];
+ 	int qsel_to_ep[TX_DESC_QSEL_MAX];
+ 
++	/* protects hiq_budget and hiq_refill */
++	spinlock_t hiq_lock;
++	u32 hiq_budget;
++	unsigned long hiq_refill;
++
+ 	struct workqueue_struct *txwq, *rxwq;
+ 
+ 	struct sk_buff_head tx_queue[RTW_USB_EP_MAX];
+diff --git a/drivers/net/wireless/realtek/rtw88/util.c b/drivers/net/wireless/realtek/rtw88/util.c
+index 66819f694..fcd6eb1ab 100644
+--- a/drivers/net/wireless/realtek/rtw88/util.c
++++ b/drivers/net/wireless/realtek/rtw88/util.c
+@@ -122,7 +122,7 @@ static void rtw_collect_sta_iter(void *data, struct ieee80211_sta *sta)
+ 	struct rtw_iter_stas_data *iter_stas = data;
+ 	struct rtw_stas_entry *stas_entry;
+ 
+-	stas_entry = kmalloc(sizeof(*stas_entry), GFP_ATOMIC);
++	stas_entry = kmalloc_obj(*stas_entry, GFP_ATOMIC);
+ 	if (!stas_entry)
+ 		return;
+ 
+@@ -172,7 +172,7 @@ static void rtw_collect_vif_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
+ 	struct rtw_iter_vifs_data *iter_stas = data;
+ 	struct rtw_vifs_entry *vifs_entry;
+ 
+-	vifs_entry = kmalloc(sizeof(*vifs_entry), GFP_ATOMIC);
++	vifs_entry = kmalloc_obj(*vifs_entry, GFP_ATOMIC);
+ 	if (!vifs_entry)
+ 		return;
+ 

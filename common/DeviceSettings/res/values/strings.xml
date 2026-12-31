@@ -1,0 +1,159 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright (C) 2014-2020 The OmniROM Project
+
+     Licensed under the Apache License, Version 2.0 (the "License");
+     you may not use this file except in compliance with the License.
+     You may obtain a copy of the License at
+
+          http://www.apache.org/licenses/LICENSE-2.0
+
+     Unless required by applicable law or agreed to in writing, software
+     distributed under the License is distributed on an "AS IS" BASIS,
+     WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+     See the License for the specific language governing permissions and
+     limitations under the License.
+-->
+<resources>
+    <string name="advanced_settings">Handheld Settings</string>
+    <string name="advanced_settings_summary">Performance, controls, charging and status line</string>
+    <string name="category_profile">Performance profile</string>
+    <string name="perf_profile_title">Profile</string>
+    <string name="perf_profile_battery">Battery</string>
+    <string name="perf_profile_balanced">Balanced</string>
+    <string name="perf_profile_performance">Performance</string>
+    <string name="perf_profile_custom">Custom (set below)</string>
+    <string name="status_overlay_title">Live status line</string>
+    <string name="status_overlay_summary">Show CPU, GPU, RAM and temperature on top of the screen</string>
+    <string name="status_overlay_items_title">Status line items</string>
+    <string name="status_overlay_items_none">Nothing selected</string>
+    <string name="status_overlay_cpu_title">CPU frequency</string>
+    <string name="status_overlay_gpu_title">GPU frequency</string>
+    <string name="status_overlay_ram_title">RAM usage</string>
+    <string name="status_overlay_ram_summary">Percentage of memory in use</string>
+    <string name="status_overlay_temp_title">SoC temperature</string>
+    <string name="status_overlay_item_cpu">CPU</string>
+    <string name="status_overlay_item_gpu">GPU</string>
+    <string name="status_overlay_item_ram">RAM</string>
+    <string name="status_overlay_item_temp">Temperature</string>
+    <string name="status_overlay_fahrenheit_title">Temperature in Fahrenheit</string>
+    <string name="status_overlay_celsius_summary">Showing °C</string>
+    <string name="status_overlay_fahrenheit_summary">Showing °F</string>
+    <string name="status_overlay_notification">Showing the live status line</string>
+    <string name="cpu_governor_title">Governor</string>
+    <string name="gpu_governor_title">Governor</string>    
+    <string name="cpu_max_freq_title">Maximum frequency</string>
+    <!-- One per CPU cluster on big.LITTLE SoCs, e.g. "Maximum frequency (CPU 4–5)" -->
+    <string name="cpu_max_freq_cluster_title">Maximum frequency (CPU %1$s)</string>
+    <string name="gpu_max_freq_title">Maximum frequency</string>
+    <string name="gpu_min_freq_title">Minimum frequency</string>    
+    <string name="category_cpu">CPU scaling</string>
+    <string name="top_app_big_cores_title">Run active app on big cores</string>
+    <string name="top_app_big_cores_summary">Keeps the active app on the four faster CPU cores. May increase power use.</string>
+    <string name="category_gpu">GPU scaling</string>    
+    <string name="category_memory">Memory</string>
+    <string name="dmc_governor_title">Memory frequency governor</string>
+    <string name="dmc_max_freq_title">Maximum memory frequency</string>
+    <string name="ram_extension_title">RAM extension</string>
+    <string name="ram_extension_pending">%1$s (restart to apply, currently %2$s)</string>
+    <string name="ram_extension_dialog_title">Change RAM extension?</string>
+    <string name="ram_extension_dialog_message">Reserves %1$s of storage as swap for compressed memory. The change takes effect after a restart.</string>
+    <string name="ram_extension_dialog_message_off">Turns off the swap file on storage. The change takes effect after a restart.</string>
+    <string name="ram_extension_restart_now">Restart now</string>
+    <string name="ram_extension_restart_later">Later</string>
+    <string name="ram_extension_no_space">Not enough free storage. Keep at least %1$s free after the RAM extension.</string>
+    <string name="category_battery">Battery</string>
+    <string name="charge_limit_title">Charge limit</string>
+    <string name="charge_limit_off" formatted="false">Off (charge to 100%)</string>
+    <string name="charge_limit_summary">Stop charging at %1$s. Runs from the charger while plugged in.</string>
+    <string name="perf_warning_title">Use the Performance profile?</string>
+    <string name="perf_warning_message">Keeps the GPU and memory at full speed and lets the CPU reach its top frequency. The device will run warmer and the battery will drain faster.</string>
+    <string name="cpu_overclock_title">CPU overclock</string>
+    <string name="cpu_overclock_frequencies">Cortex-A53 (%1$s MHz)\nCortex-A73 (%2$s MHz)</string>
+    <string name="cpu_overclock_summary">Available until reboot\n%1$s</string>
+    <string name="cpu_overclock_warning">%1$s\n\nOverclocking can increase heat and battery drain and may cause crashes or freezes. The device restores your normal CPU limits on the next boot. If it freezes, power it off and back on.</string>
+    <string name="cpu_overclock_confirm">Enable until reboot</string>
+    <string name="cpu_overclock_failed">Couldn’t change the CPU overclock. Restart to restore your normal CPU limits.</string>
+    <string name="perf_warning_confirm">Use Performance</string>
+    <string name="category_audio">Audio</string>
+    <string name="low_latency_audio_title">Low-latency audio</string>
+    <string name="low_latency_audio_summary">Mixes audio in 5 ms blocks for games and emulators that ask for low latency. May crackle under heavy load. Sound stops for a moment when you change this.</string>
+    <string name="category_controls">Controls</string>
+    <string name="joymouse_title">Right-stick mouse</string>
+    <string name="joymouse_summary">Hold L3 + R3 to switch the right stick between gamepad and mouse. L1 / L3 click, R1 / R3 right-click, R2 middle-click.</string>
+    <string name="joymouse_speed_title">Mouse speed</string>
+    <string name="joymouse_deadzone_title">Mouse deadzone</string>
+    <string name="joymouse_deadzone_summary">Percentage of stick travel ignored around the centre</string>
+    <string name="joymouse_notif_channel">Right-stick mouse</string>
+    <string name="joymouse_notif_title">Right-stick mouse available</string>
+    <string name="joymouse_notif_text">Hold L3 + R3 to use the right stick as a mouse. Change it in Handheld Settings.</string>
+    <string name="category_hdmi">HDMI</string>
+    <string name="hdmi_launcher_title">Launcher on HDMI</string>
+    <string name="hdmi_launcher_none">Don\'t change</string>
+    <string name="category_lid">Lid</string>
+    <string name="lid_action_title">When the lid is closed</string>
+    <string name="lid_action_sleep">Sleep</string>
+    <string name="lid_action_screen_off">Turn off the screen, keep playing</string>
+    <string name="lid_action_none">Do nothing (HDMI docked)</string>
+
+
+    <string name="hdmi_settings_title">HDMI settings</string>
+    <string name="hdmi_settings_summary">Launcher, handheld screen, rotation, resolution, audio formats and TV controls</string>
+    <string name="hdmi_status_title">Connected display</string>
+    <string name="hdmi_disconnected">No external display connected</string>
+    <string name="hdmi_connected">%1$s · %2$s</string>
+    <string name="hdmi_screen_off_title">Turn off handheld screen</string>
+    <string name="hdmi_screen_off_summary">Blank only the handheld screen while HDMI is active. Restore it when HDMI disconnects.</string>
+    <string name="hdmi_keep_awake_title">Keep awake on HDMI</string>
+    <string name="hdmi_keep_awake_summary">Prevent idle sleep while an external display is active. Uses more battery.</string>
+    <string name="hdmi_rotation_title">HDMI rotation</string>
+    <string name="hdmi_rotation_auto">Follow apps</string>
+    <string name="hdmi_mode_title">Resolution and refresh rate</string>
+    <string name="hdmi_mode_auto">Automatic (display preferred mode)</string>
+    <string name="hdmi_connect_for_modes">Connect HDMI to choose an advertised display mode</string>
+    <string name="hdmi_mode_confirm_title">Keep this display mode?</string>
+    <string name="hdmi_mode_confirm_message">Reverting in %1$d seconds. Confirm only if the HDMI picture is working.</string>
+    <string name="hdmi_mode_keep">Keep</string>
+    <string name="hdmi_mode_revert">Revert</string>
+    <string name="hdmi_color_format_title">Colour format</string>
+    <string name="hdmi_color_format_auto">Automatic (full colour resolution)</string>
+    <string name="hdmi_color_format_444">YCbCr 4:4:4</string>
+    <string name="hdmi_color_format_422">YCbCr 4:2:2 (softer text)</string>
+    <string name="hdmi_color_format_420">YCbCr 4:2:0 (softer text, needs less bandwidth)</string>
+    <string name="hdmi_color_format_unsupported">Not supported by this kernel</string>
+    <string name="hdmi_color_format_summary">%1$s. Used when the display and mode support it.</string>
+    <string name="hdmi_color_format_summary_active">%1$s. Now sending %2$s.</string>
+    <string name="hdmi_color_format_active">%1$s, %2$s-bit</string>
+    <string name="hdmi_color_format_confirm_title">Keep this colour format?</string>
+    <string name="hdmi_setting_failed">Could not apply the HDMI setting</string>
+    <string name="hdmi_audio_category">Audio</string>
+    <string name="hdmi_audio_mode_title">Audio formats</string>
+    <string name="hdmi_audio_mode_auto">Automatic</string>
+    <string name="hdmi_audio_mode_stereo">Stereo only</string>
+    <string name="hdmi_audio_mode_manual">Manual</string>
+    <string name="hdmi_audio_mode_auto_summary">Use the formats the TV or receiver reports</string>
+    <string name="hdmi_audio_mode_stereo_summary">Always send stereo PCM. Apps mix surround down to two channels.</string>
+    <string name="hdmi_audio_mode_manual_summary">Send the formats chosen below, even if the TV or receiver doesn\'t report them</string>
+    <string name="hdmi_audio_formats_title">Manual formats</string>
+    <string name="hdmi_audio_formats_none">Stereo PCM only</string>
+    <string name="hdmi_audio_formats_disabled">Choose Manual above to pick formats</string>
+    <string name="hdmi_audio_pcm51">5.1 PCM</string>
+    <string name="hdmi_audio_pcm71">7.1 PCM</string>
+    <string name="hdmi_audio_ac3">Dolby Digital (AC-3)</string>
+    <string name="hdmi_audio_eac3">Dolby Digital Plus (E-AC-3)</string>
+    <string name="hdmi_audio_eac3_joc">Dolby Digital Plus with Dolby Atmos</string>
+    <string name="hdmi_audio_dts">DTS</string>
+    <string name="hdmi_audio_apply_note">Sound stops for a moment when you change this.</string>
+    <string name="hdmi_cec_category">TV control (CEC)</string>
+    <string name="hdmi_cec_title">Enable HDMI-CEC</string>
+    <string name="hdmi_cec_summary">Use supported TV remote and power controls over HDMI</string>
+    <string name="hdmi_cec_unavailable">CEC service is unavailable on this build</string>
+    <string name="hdmi_cec_volume_title">Control TV volume</string>
+    <string name="hdmi_cec_volume_summary">Send supported volume commands through HDMI-CEC</string>
+    <string name="hdmi_cec_power_title">TV power control</string>
+    <string name="hdmi_cec_input_sleep_title">Sleep when TV switches away</string>
+    <string name="hdmi_cec_input_sleep_summary">Sleep when another HDMI source becomes active. TV remote power commands still work when this is off.</string>
+    <string name="hdmi_cec_power_none">Do not control TV power</string>
+    <string name="hdmi_cec_power_tv">Control TV power</string>
+    <string name="hdmi_cec_power_audio">Control TV and audio-system power</string>
+    <string name="hdmi_cec_power_broadcast">Control power of all HDMI devices</string>
+</resources>

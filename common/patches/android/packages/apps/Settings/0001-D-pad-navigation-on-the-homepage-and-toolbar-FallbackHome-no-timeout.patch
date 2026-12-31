@@ -1,0 +1,52 @@
+# Project: packages/apps/Settings
+# Group: handheld
+# Label: Settings toolbar collapses while navigating with the D-pad (needs frameworks/base 0007), FallbackHome has no progress timeout (losrock). The homepage D-pad focus fix is not needed here: this Settings no longer blocks focus in the homepage container.
+# Source: losrock patches (Miyoo Flip), rebased onto los17
+#
+diff --git a/src/com/android/settings/FallbackHome.java b/src/com/android/settings/FallbackHome.java
+index d62b6c2..f1c25e4 100644
+--- a/src/com/android/settings/FallbackHome.java
++++ b/src/com/android/settings/FallbackHome.java
+@@ -113,7 +113,7 @@ public class FallbackHome extends Activity {
+     protected void onResume() {
+         super.onResume();
+         if (mProvisioned) {
+-            mHandler.postDelayed(mProgressTimeoutRunnable, mProgressTimeout);
++            ///mHandler.postDelayed(mProgressTimeoutRunnable, mProgressTimeout);
+         }
+     }
+ 
+diff --git a/src/com/android/settings/core/SettingsBaseActivity.java b/src/com/android/settings/core/SettingsBaseActivity.java
+index deed076..7255dd0 100644
+--- a/src/com/android/settings/core/SettingsBaseActivity.java
++++ b/src/com/android/settings/core/SettingsBaseActivity.java
+@@ -26,7 +26,9 @@ import android.os.Bundle;
+ import android.os.SystemProperties;
+ import android.text.TextUtils;
+ import android.util.Log;
++import android.view.KeyEvent;
+ import android.view.LayoutInflater;
++import android.view.MotionEvent;
+ import android.view.View;
+ import android.view.ViewGroup;
+ import android.view.Window;
+@@ -420,6 +422,19 @@ public class SettingsBaseActivity extends FragmentActivity implements CategoryHa
+         getToolbarDelegate().removeOnItemSelectedListener();
+     }
+ 
++    // losrock (from GammaOS): collapse the toolbar during d-pad navigation on handhelds.
++    @Override
++    public boolean dispatchKeyEvent(KeyEvent event) {
++        getToolbarDelegate().onKeyNavigation(event);
++        return super.dispatchKeyEvent(event);
++    }
++
++    @Override
++    public boolean dispatchTouchEvent(MotionEvent event) {
++        getToolbarDelegate().onTouchNavigation(event);
++        return super.dispatchTouchEvent(event);
++    }
++
+     private CollapsingToolbarDelegate getToolbarDelegate() {
+         if (mToolbarDelegate == null) {
+             mToolbarDelegate = new CollapsingToolbarDelegate(new EmptyDelegateCallback(), true);

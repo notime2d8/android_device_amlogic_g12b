@@ -1,0 +1,9 @@
+# The Wi-Fi HAL (libwifi-hal, USB dongle autodetection) loads the dongle's
+# driver itself: it reads modules.alias/modules.dep and the .ko files in
+# /vendor/lib/modules (labelled vendor_file), calls finit_module, and renames
+# the new interface to wifi.interface (wlan0).
+allow hal_wifi_default vendor_file:dir r_dir_perms;
+allow hal_wifi_default vendor_file:file r_file_perms;
+allow hal_wifi_default vendor_file:system module_load;
+allow hal_wifi_default self:global_capability_class_set sys_module;
+allowxperm hal_wifi_default self:udp_socket ioctl { SIOCGIFFLAGS SIOCSIFFLAGS SIOCSIFNAME };

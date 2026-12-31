@@ -1,0 +1,41 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] gralloc: linear composer buffers on request of the composer
+
+The DPU capabilities are global, but on Meson G12 only the OSD1 plane of
+VIU1 decodes AFBC; the VIU2 planes (HDMI by default) scan out linear
+buffers only. drm_hwcomposer sets vendor.gralloc.linear_scanout=1 while
+such a display is connected. Buffers with a composer usage are then
+allocated linear, like the framebuffer targets with
+gralloc_hwc_fb_disable_afbc, so that display keeps its overlay planes.
+Buffers allocated earlier stay AFBC; the composer hands those to the GPU.
+
+--- a/product/wsialloc/android/src/core/formats.cpp
++++ b/product/wsialloc/android/src/core/formats.cpp
+@@ -23,6 +23,9 @@
+ #include <optional>
+ 
+ #include <hardware/gralloc1.h>
++#ifdef __ANDROID__
++#include <cutils/properties.h>
++#endif
+ 
+ #include "usages.h"
+ #include "helper_functions.h"
+@@ -897,6 +900,17 @@
+ 		fmt_flags &= ~(F_AFBC | F_AFRC | F_BL_YUV);
+ 	}
+ 
++#ifdef __ANDROID__
++	if ((usage & GRALLOC_USAGE_HW_COMPOSER) && property_get_bool("vendor.gralloc.linear_scanout", 0))
++	{
++		/* Meson: the composer sets this property while a display is connected whose planes
++		 * only scan out linear buffers (VIU2). Which display will show a buffer is not known
++		 * when it is allocated, so keep every composer buffer linear meanwhile.
++		 */
++		fmt_flags &= ~(F_AFBC | F_AFRC | F_BL_YUV);
++	}
++#endif
++
+ 	if (fmt_flags & F_AFRC)
+ 	{
+ 		const auto afrc_format = get_afrc_format(fmt_info, usage, producers, consumers);

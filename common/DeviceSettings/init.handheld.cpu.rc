@@ -1,0 +1,7 @@
+# Android moves tasks into and out of top-app as the active app changes.
+# Both G12B handhelds use CPUs 2-5 for their Cortex-A73 cluster.
+on property:sys.boot_completed=1 && property:persist.sys.max3pro.top_app_big_cores=true
+    write /dev/cpuset/top-app/cpus 2-5
+
+on property:sys.boot_completed=1 && property:persist.sys.max3pro.top_app_big_cores=false
+    copy /dev/cpuset/cpus /dev/cpuset/top-app/cpus

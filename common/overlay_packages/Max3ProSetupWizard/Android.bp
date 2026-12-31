@@ -1,0 +1,10 @@
+// Short LineageOS setup wizard (welcome, language, network, date/time), from the Rockchip handheld trees.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+runtime_resource_overlay {
+    name: "Max3ProSetupWizard",
+    resource_dirs: ["res"],
+    sdk_version: "current",
+    vendor: true,
+}

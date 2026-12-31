@@ -1,0 +1,5 @@
+# Read the pstore (ramoops) kernel log after a reset without adb root.
+userdebug_or_eng(`
+  allow shell pstorefs:dir r_dir_perms;
+  allow shell pstorefs:file r_file_perms;
+')

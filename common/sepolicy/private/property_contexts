@@ -1,0 +1,8 @@
+# Handheld Settings (DeviceSettings) choices, applied by init.g12b.handheld.rc
+# and read by joyMouse
+persist.sys.max3pro.    u:object_r:max3pro_handheld_prop:s0 prefix string
+persist.sys.max3pro.top_app_big_cores u:object_r:max3pro_handheld_prop:s0 exact bool
+# sys.max3pro.audio.apply: Handheld Settings bumps it to have
+# init.g12b.handheld.rc restart the audio HAL (not persistent, so nothing
+# restarts at boot)
+sys.max3pro.    u:object_r:max3pro_handheld_prop:s0 prefix string

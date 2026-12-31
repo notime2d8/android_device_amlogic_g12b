@@ -1,0 +1,9 @@
+# Disable unused system apps on first boot (see /system/bin/handheld_disable_unused.sh)
+service handheld_disable_unused /system/bin/handheld_disable_unused.sh
+    user system
+    group system
+    oneshot
+    disabled
+
+on property:sys.boot_completed=1
+    start handheld_disable_unused

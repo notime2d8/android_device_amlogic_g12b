@@ -1,0 +1,50 @@
+#
+# Built-in controls of the Hardkernel ODROID-GO Ultra: odroid-gou-joypad
+# driver, input device "GO-Ultra Gamepad" (vendor 0000, product 1000).
+# The codes are the ones the stock kernel device tree sends
+# (meson-g12b-odroid-go-ultra.dts, gou_joypad), unlike the Max 3 Pro, whose
+# device tree remaps them to arrow keys and Home/Back.
+#
+# The labels follow the printed legends: the button printed "A" sends
+# BTN_EAST (305), which is Android's BUTTON_B code, so A and B are swapped
+# here against the Max 3 Pro file to keep A = confirm.
+#
+# D-pad (BTN_DPAD_*)
+key 544   DPAD_UP
+key 545   DPAD_DOWN
+key 546   DPAD_LEFT
+key 547   DPAD_RIGHT
+
+# Face buttons: printed A (BTN_EAST), B (BTN_SOUTH), X (BTN_NORTH), Y (BTN_WEST)
+key 305   BUTTON_A
+key 304   BUTTON_B
+key 307   BUTTON_X
+key 308   BUTTON_Y
+
+# Shoulders and triggers (digital)
+key 310   BUTTON_L1
+key 311   BUTTON_R1
+key 312   BUTTON_L2
+key 313   BUTTON_R2
+
+# F1 / F6 (printed): Select / Start
+key 314   BUTTON_SELECT
+key 315   BUTTON_START
+
+# F3 / F4: stick clicks (L3 + R3 together toggles joyMouse)
+key 317   BUTTON_THUMBL
+key 318   BUTTON_THUMBR
+
+# F2 (BTN_MODE) = Home, F5 (BTN_C) = Back
+key 316   HOME
+key 306   BACK
+
+# Left stick
+axis 0x00 X  flat 32
+axis 0x01 Y  flat 32
+# Right stick: the driver reports it on ABS_Z / ABS_RZ
+axis 0x02 Z  flat 32
+axis 0x05 RZ flat 32
+# 6.18 kernel (rocknix-joypad): the right stick is ABS_RX/ABS_RY
+axis 0x03 Z  flat 32
+axis 0x04 RZ flat 32

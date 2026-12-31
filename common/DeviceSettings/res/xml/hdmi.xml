@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    <Preference android:key="hdmi_status" android:title="@string/hdmi_status_title" />
+    <ListPreference android:key="hdmi_launcher" android:title="@string/hdmi_launcher_title"
+        android:dialogTitle="@string/hdmi_launcher_title" android:defaultValue=""
+        app:useSimpleSummaryProvider="true" />
+    <SwitchPreferenceCompat android:key="hdmi_screen_off" android:defaultValue="false"
+        android:title="@string/hdmi_screen_off_title" android:summary="@string/hdmi_screen_off_summary" />
+    <SwitchPreferenceCompat android:key="hdmi_keep_awake" android:defaultValue="false"
+        android:title="@string/hdmi_keep_awake_title" android:summary="@string/hdmi_keep_awake_summary" />
+    <ListPreference android:key="hdmi_rotation" android:title="@string/hdmi_rotation_title"
+        android:defaultValue="-1" android:entries="@array/hdmi_rotation_entries"
+        android:entryValues="@array/hdmi_rotation_values" app:useSimpleSummaryProvider="true" />
+    <ListPreference android:key="hdmi_mode" android:title="@string/hdmi_mode_title"
+        android:persistent="false" />
+    <ListPreference android:key="hdmi_color_format" android:title="@string/hdmi_color_format_title"
+        android:entries="@array/hdmi_color_format_entries"
+        android:entryValues="@array/hdmi_color_format_values" android:persistent="false" />
+    <PreferenceCategory android:key="hdmi_audio_category" android:title="@string/hdmi_audio_category">
+        <ListPreference android:key="hdmi_audio_mode" android:title="@string/hdmi_audio_mode_title"
+            android:dialogTitle="@string/hdmi_audio_mode_title"
+            android:entries="@array/hdmi_audio_mode_entries"
+            android:entryValues="@array/hdmi_audio_mode_values" android:persistent="false" />
+        <MultiSelectListPreference android:key="hdmi_audio_formats"
+            android:title="@string/hdmi_audio_formats_title"
+            android:dialogTitle="@string/hdmi_audio_formats_title"
+            android:entries="@array/hdmi_audio_format_entries"
+            android:entryValues="@array/hdmi_audio_format_values" android:persistent="false" />
+    </PreferenceCategory>
+    <PreferenceCategory android:title="@string/hdmi_cec_category">
+        <SwitchPreferenceCompat android:key="hdmi_cec" android:persistent="false"
+            android:title="@string/hdmi_cec_title" />
+        <SwitchPreferenceCompat android:key="hdmi_cec_volume" android:persistent="false"
+            android:title="@string/hdmi_cec_volume_title" android:dependency="hdmi_cec"
+            android:summary="@string/hdmi_cec_volume_summary" />
+        <ListPreference android:key="hdmi_cec_power" android:title="@string/hdmi_cec_power_title"
+            android:entries="@array/hdmi_cec_power_entries" android:entryValues="@array/hdmi_cec_power_values"
+            android:persistent="false" android:dependency="hdmi_cec" app:useSimpleSummaryProvider="true" />
+        <SwitchPreferenceCompat android:key="hdmi_cec_input_sleep" android:persistent="false"
+            android:title="@string/hdmi_cec_input_sleep_title" android:dependency="hdmi_cec"
+            android:summary="@string/hdmi_cec_input_sleep_summary" />
+    </PreferenceCategory>
+</PreferenceScreen>

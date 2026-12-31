@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+   <!-- Never send LineageOS stats unless the user opts in (already the
+         upstream default, pinned here since the setup wizard no longer asks) -->
+    <bool name="def_stats_collection">false</bool>
+
+</resources>

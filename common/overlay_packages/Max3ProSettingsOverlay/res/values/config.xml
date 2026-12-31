@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
+    <!-- RGB10 Max 3 Pro Settings values (shared handheld set from the
+         Rockchip tree, plus this board's own) -->
+    <bool name="config_show_device_header_in_device_info">true</bool>
+    <bool name="config_enableColorTemperature">true</bool>
+    <bool name="config_storage_manager_settings_enabled">true</bool>
+    <bool name="config_show_emergency_info_in_device_info">false</bool>
+    <bool name="config_suw_support_face_enroll">false</bool>
+    <bool name="auto_confirm_bluetooth_activation_dialog">true</bool>
+    <bool name="config_show_app_info_settings_memory">true</bool>
+    <bool name="config_show_app_info_settings_battery">true</bool>
+    <!-- No telephony -->
+    <bool name="config_show_mobile_plan">false</bool>
+    <bool name="config_show_call_volume">false</bool>
+    <bool name="config_show_premium_sms">false</bool>
+    <bool name="config_show_data_saver">false</bool>
+    <bool name="config_show_sim_info">false</bool>
+    <bool name="config_show_emergency_settings">false</bool>
+    <bool name="config_show_emergency_gesture_settings">false</bool>
+    <bool name="config_hide_swipe_security_option">true</bool>
+    <bool name="config_show_manage_device_admin">false</bool>
+    <!-- No OTA server -->
+    <bool name="config_show_system_update_settings">false</bool>
+    <bool name="config_show_reset_dashboard">true</bool>
+    <bool name="config_show_top_level_battery">true</bool>
+    <!-- No assistant, no rumble motor, no built-in Wi-Fi for a hotspot -->
+    <bool name="config_show_assist_and_voice_input">false</bool>
+    <bool name="config_show_vibrate_input_devices">false</bool>
+    <bool name="config_show_wifi_hotspot_settings">false</bool>
+
+    <!-- From the Rockchip handheld trees (HandheldSettingsOverlay) -->
+    <bool name="config_show_avatar_in_homepage">true</bool>
+    <bool name="config_show_branded_account_in_device_info">true</bool>
+    <bool name="config_show_tts_settings_summary">false</bool>
+    <bool name="config_gesture_settings_enabled">true</bool>
+    <bool name="config_show_encryption_and_credentials_encryption_status">false</bool>
+    <bool name="config_show_enabled_vr_listeners">false</bool>
+    <bool name="config_advanced_vpn_enabled">true</bool>
+    <bool name="config_app_battery_usage_list_enabled">true</bool>
+    <bool name="config_show_wifi_hotspot_speed">false</bool>
+</resources>

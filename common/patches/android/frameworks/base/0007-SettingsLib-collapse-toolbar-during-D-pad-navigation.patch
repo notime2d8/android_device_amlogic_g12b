@@ -1,0 +1,147 @@
+# Project: frameworks/base
+# Group: handheld
+# Label: SettingsLib collapsing toolbar collapses while navigating with the D-pad (GammaOS); used by the Settings patch
+# Source: losrock patches (Miyoo Flip), trimmed to the parts that fit the Max 3 Pro (rebased onto los17)
+# Files:
+#   packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarAppCompatActivity.java
+#   packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarBaseActivity.java
+#   packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarDelegate.java
+#
+diff --git a/packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarAppCompatActivity.java b/packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarAppCompatActivity.java
+index 55961a4..3746283 100644
+--- a/packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarAppCompatActivity.java
++++ b/packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarAppCompatActivity.java
+@@ -20,7 +20,9 @@ import android.app.ActionBar;
+ import android.content.res.Resources;
+ import android.os.Build;
+ import android.os.Bundle;
++import android.view.KeyEvent;
+ import android.view.LayoutInflater;
++import android.view.MotionEvent;
+ import android.view.View;
+ import android.view.ViewGroup;
+ import android.widget.Toolbar;
+@@ -292,6 +294,19 @@ public class CollapsingToolbarAppCompatActivity extends AppCompatActivity implem
+         return getToolbarDelegate().getAppBarLayout();
+     }
+ 
++    // losrock (from GammaOS): collapse the toolbar during d-pad navigation on handhelds.
++    @Override
++    public boolean dispatchKeyEvent(KeyEvent event) {
++        getToolbarDelegate().onKeyNavigation(event);
++        return super.dispatchKeyEvent(event);
++    }
++
++    @Override
++    public boolean dispatchTouchEvent(MotionEvent event) {
++        getToolbarDelegate().onTouchNavigation(event);
++        return super.dispatchTouchEvent(event);
++    }
++
+     private CollapsingToolbarDelegate getToolbarDelegate() {
+         if (mToolbardelegate == null) {
+             mToolbardelegate = new CollapsingToolbarDelegate(new DelegateCallback(), true);
+diff --git a/packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarBaseActivity.java b/packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarBaseActivity.java
+index a5bc3b2..8c8c8b1 100644
+--- a/packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarBaseActivity.java
++++ b/packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarBaseActivity.java
+@@ -21,7 +21,9 @@ import android.content.pm.PackageManager;
+ import android.content.res.Resources;
+ import android.os.Build;
+ import android.os.Bundle;
++import android.view.KeyEvent;
+ import android.view.LayoutInflater;
++import android.view.MotionEvent;
+ import android.view.View;
+ import android.view.ViewGroup;
+ import android.widget.Toolbar;
+@@ -291,6 +293,19 @@ public class CollapsingToolbarBaseActivity extends FragmentActivity implements
+         return packageManager.hasSystemFeature(PackageManager.FEATURE_WATCH);
+     }
+ 
++    // losrock (from GammaOS): collapse the toolbar during d-pad navigation on handhelds.
++    @Override
++    public boolean dispatchKeyEvent(KeyEvent event) {
++        getToolbarDelegate().onKeyNavigation(event);
++        return super.dispatchKeyEvent(event);
++    }
++
++    @Override
++    public boolean dispatchTouchEvent(MotionEvent event) {
++        getToolbarDelegate().onTouchNavigation(event);
++        return super.dispatchTouchEvent(event);
++    }
++
+     private CollapsingToolbarDelegate getToolbarDelegate() {
+         if (mToolbardelegate == null) {
+             mToolbardelegate = new CollapsingToolbarDelegate(new DelegateCallback(), true);
+diff --git a/packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarDelegate.java b/packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarDelegate.java
+index a8d8184..e4edddf 100644
+--- a/packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarDelegate.java
++++ b/packages/SettingsLib/CollapsingToolbarBaseActivity/src/com/android/settingslib/collapsingtoolbar/CollapsingToolbarDelegate.java
+@@ -28,7 +28,9 @@ import android.graphics.text.LineBreakConfig;
+ import android.os.Build;
+ import android.os.Bundle;
+ import android.util.Log;
++import android.view.KeyEvent;
+ import android.view.LayoutInflater;
++import android.view.MotionEvent;
+ import android.view.View;
+ import android.view.ViewGroup;
+ import android.widget.FrameLayout;
+@@ -88,6 +90,12 @@ public class CollapsingToolbarDelegate {
+     private CollapsingToolbarLayout mCollapsingToolbarLayout;
+     @Nullable
+     private AppBarLayout mAppBarLayout;
++    // losrock (from GammaOS): the app bar given to autoSetCollapsingToolbarLayoutScrolling, and
++    // whether d-pad navigation has collapsed it. While collapsed by the d-pad, nested scrolling
++    // from focus changes may not expand it again (it bounced back on every key press); the next
++    // touch gives normal behaviour back.
++    private AppBarLayout mScrollingAppBarLayout;
++    private boolean mBlockAppBarExpansion;
+     @NonNull
+     private Toolbar mToolbar;
+     @Nullable
+@@ -588,10 +596,42 @@ public class CollapsingToolbarDelegate {
+             }, false);
+     }
+ 
++    /**
++     * losrock (from GammaOS): collapses the app bar when the d-pad is used, so the list gets the
++     * whole screen on a handheld. Call from the host's dispatchKeyEvent. Expanding again on
++     * d-pad scrolls is already blocked by IgnoreNonTouchScrollBehavior in this version.
++     */
++    public void onKeyNavigation(KeyEvent event) {
++        if (event.getAction() != KeyEvent.ACTION_DOWN || mScrollingAppBarLayout == null) {
++            return;
++        }
++        switch (event.getKeyCode()) {
++            case KeyEvent.KEYCODE_DPAD_UP:
++            case KeyEvent.KEYCODE_DPAD_DOWN:
++            case KeyEvent.KEYCODE_DPAD_LEFT:
++            case KeyEvent.KEYCODE_DPAD_RIGHT:
++                if (!mBlockAppBarExpansion) {
++                    mScrollingAppBarLayout.setExpanded(false, false);
++                    mBlockAppBarExpansion = true;
++                }
++                break;
++            default:
++                break;
++        }
++    }
++
++    /** losrock: touch input lets the next d-pad press collapse the app bar again. */
++    public void onTouchNavigation(MotionEvent event) {
++        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
++            mBlockAppBarExpansion = false;
++        }
++    }
++
+     private void autoSetCollapsingToolbarLayoutScrolling(AppBarLayout appBarLayout) {
+         if (appBarLayout == null) {
+             return;
+         }
++        mScrollingAppBarLayout = appBarLayout;
+         final CoordinatorLayout.LayoutParams params =
+                 (CoordinatorLayout.LayoutParams) appBarLayout.getLayoutParams();
+         final AppBarLayout.Behavior behavior = new IgnoreNonTouchScrollBehavior();

@@ -1,0 +1,14 @@
+# sysfs
+genfscon sysfs /devices/virtual/nanohub/nanohub       u:object_r:sysfs_nanoapp_cmd:s0
+genfscon sysfs /module/mali_kbase/parameters/large_page_conf u:object_r:sysfs_gpu:s0
+genfscon sysfs /devices/platform/soc/ff600000.bus/ff600000.hdmi-tx/extcon u:object_r:sysfs_extcon:s0
+genfscon sysfs /devices/platform/soc/ff900000.vpu/drm/card0/card0-HDMI-A-1 u:object_r:sysfs_extcon:s0
+# RK818 charger/fuel gauge: the health HAL reads battery/present, capacity, ...
+genfscon sysfs /devices/platform/soc/ff800000.bus/ff805000.i2c/i2c-0/0-001c/rk818-charger.9.auto/power_supply u:object_r:sysfs_batteryinfo:s0
+
+# ---- handheld ----
+# pwm-backlight node "backlight" (meson-g12b-odroid-go-ultra.dts)
+genfscon sysfs /devices/platform/backlight u:object_r:sysfs_leds:s0
+# HDMI colour format (kernel patch 0055)
+genfscon sysfs /module/meson_drm/parameters/hdmi_color_format u:object_r:sysfs_max3pro_hdmi_format:s0
+genfscon sysfs /module/meson_drm/parameters/hdmi_output_format u:object_r:sysfs_max3pro_hdmi_format:s0

@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Android overlay for the G12B handhelds. build/tasks/dtimages.mk packs it into
+ * dtbo.img and U-Boot applies it on top of the kernel's DTB.
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			/* Lets userspace and the bootloader tell an Android boot apart */
+			android-boot = "@ANDROID_BOOT@";
+		};
+	};
+
+	/*
+	 * The eMMC must be mmcblk0, because U-Boot's blkdevparts= names it.
+	 * Without aliases the numbers follow probe order.
+	 */
+	fragment@1 {
+		target-path = "/aliases";
+		__overlay__ {
+			mmc0 = "/soc/mmc@ffe07000";
+			mmc1 = "/soc/mmc@ffe05000";
+		};
+	};
+	/*
+	 * Private memory pool for the video decoder (kernel patch 0069). HEVC and
+	 * VP9 need large contiguous buffers, about 124 MiB at 1080p; 128 MiB was
+	 * just short. The RAM is taken permanently.
+	 *
+	 * Not "reusable": the kernel would fill it with page cache, and large
+	 * allocations would fail. arm64 needs no-map for a coherent pool.
+	 */
+	fragment@2 {
+		target-path = "/reserved-memory";
+		__overlay__ {
+			vdec_cma: vdec-cma {
+				compatible = "shared-dma-pool";
+				no-map;
+				size = <0x0 0x0a000000>;
+				alignment = <0x0 0x400000>;
+				alloc-ranges = <0x0 0x00000000 0x0 0x40000000>;
+			};
+		};
+	};
+
+	fragment@3 {
+		target-path = "/soc/video-decoder@ff620000";
+		__overlay__ {
+			memory-region = <&vdec_cma>;
+		};
+	};
+
+	/*
+	 * ramoops: the kernel log survives a warm reset. 0x07400000 is above BL31,
+	 * below the U-Boot load addresses and outside the CMA pools. A hang leaves
+	 * no panic, so the console zone is the important one. ecc-size covers the
+	 * DDR retraining on every reset.
+	 */
+	fragment@4 {
+		target-path = "/reserved-memory";
+		__overlay__ {
+			ramoops@7400000 {
+				compatible = "ramoops";
+				reg = <0x0 0x07400000 0x0 0x100000>;
+				no-map;
+				console-size = <0x80000>;
+				record-size = <0x20000>;
+				pmsg-size = <0x10000>;
+				ecc-size = <16>;
+			};
+		};
+	};
+
+	/*
+	 * Wave420L HEVC encoder, disabled in meson-g12b.dtsi. Needs
+	 * meson/wave420l/monet.bin.
+	 */
+	fragment@5 {
+		target-path = "/soc/hevc-encoder@ff610000";
+		__overlay__ {
+			status = "okay";
+		};
+	};
+};

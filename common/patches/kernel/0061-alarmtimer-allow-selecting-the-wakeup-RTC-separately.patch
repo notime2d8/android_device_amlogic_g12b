@@ -1,0 +1,47 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] alarmtimer: allow selecting the wakeup RTC separately
+
+RTC aliases control numbering and the wall-clock RTC, but alarmtimer takes
+whichever wake-capable RTC probes first. Add an optional selection, leaving
+existing first-probed behavior unchanged when empty. This lets Max 3 Pro
+use its accurate RK818 RTC for s2idle alarms even when RK817 probes first,
+without making the SoC virtual wake timer its wall-clock source.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+---
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -49,6 +49,18 @@
+ 	  be useful to reinitialize system time when resuming from system
+ 	  sleep states. Do not specify an RTC here unless it stays powered
+ 	  during all this system's supported sleep states.
++
++config RTC_ALARMTIMER_DEVICE
++	string "RTC used for alarmtimer wakeups"
++	default ""
++	help
++	  Select the RTC used to wake the system for alarmtimer deadlines.
++	  Leave empty to use the first registered wake-capable RTC.
++
++	  This does not change the RTC used to read or synchronize wall time.
++	  The selected device must support alarms and system wakeup and have
++	  a stable name (for example through device-tree RTC aliases). If it
++	  is unavailable, alarmtimer has no RTC wakeup backend.
+ 
+ config RTC_SYSTOHC
+ 	bool "Set the RTC time based on NTP synchronization"
+diff --git a/kernel/time/alarmtimer.c b/kernel/time/alarmtimer.c
+--- a/kernel/time/alarmtimer.c
++++ b/kernel/time/alarmtimer.c
+@@ -84,6 +84,10 @@
+ 	struct rtc_device *rtc = to_rtc_device(dev);
+ 	struct platform_device *pdev;
+ 	int ret = 0;
++
++	if (CONFIG_RTC_ALARMTIMER_DEVICE[0] &&
++	    strcmp(dev_name(dev), CONFIG_RTC_ALARMTIMER_DEVICE))
++		return -ENODEV;
+ 
+ 	if (rtcdev)
+ 		return -EBUSY;

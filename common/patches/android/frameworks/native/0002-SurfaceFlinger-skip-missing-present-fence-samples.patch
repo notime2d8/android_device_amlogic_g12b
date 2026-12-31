@@ -1,0 +1,48 @@
+# Project: frameworks/native
+# Group: required
+# Label: Do not queue missing present fences as latency samples
+#
+diff --git a/services/surfaceflinger/Scheduler/src/PresentLatencyTracker.cpp b/services/surfaceflinger/Scheduler/src/PresentLatencyTracker.cpp
+index 8f3e081..bbdf4b5 100644
+--- a/services/surfaceflinger/Scheduler/src/PresentLatencyTracker.cpp
++++ b/services/surfaceflinger/Scheduler/src/PresentLatencyTracker.cpp
+@@ -43,7 +43,12 @@ Duration PresentLatencyTracker::trackPendingFrame(TimePoint compositeTime,
+         mPendingFrames.pop();
+     }
+ 
+-    mPendingFrames.emplace(compositeTime, std::move(presentFenceTime));
++    // Frames without a present fence cannot provide a latency sample. Keep
++    // draining prior samples above, but do not queue NO_FENCE or evict a real
++    // pending sample to make room for it.
++    if (presentFenceTime->isValid()) {
++        mPendingFrames.emplace(compositeTime, std::move(presentFenceTime));
++    }
+ 
+     if (CC_UNLIKELY(mPendingFrames.size() > kMaxPendingFrames)) {
+         ALOGE("%s: Too many pending frames", __func__);
+diff --git a/services/surfaceflinger/Scheduler/tests/PresentLatencyTrackerTest.cpp b/services/surfaceflinger/Scheduler/tests/PresentLatencyTrackerTest.cpp
+index df2ea83..f57aebf 100644
+--- a/services/surfaceflinger/Scheduler/tests/PresentLatencyTrackerTest.cpp
++++ b/services/surfaceflinger/Scheduler/tests/PresentLatencyTrackerTest.cpp
+@@ -42,6 +42,21 @@ TEST(PresentLatencyTrackerTest, skipsInvalidFences) {
+               Duration::fromNs(9000));
+ }
+ 
++TEST(PresentLatencyTrackerTest, missingFenceDoesNotEvictPendingSample) {
++    PresentLatencyTracker tracker;
++    FenceToFenceTimeMap fenceMap;
++    std::array<FenceToFenceTimeMap::FencePair, PresentLatencyTracker::kMaxPendingFrames> fences;
++    const TimePoint compositeTime = TimePoint::fromNs(1000);
++    for (auto& pair : fences) {
++        pair = fenceMap.makePendingFenceForTest();
++        EXPECT_EQ(tracker.trackPendingFrame(compositeTime, pair.second), Duration::zero());
++    }
++
++    EXPECT_EQ(tracker.trackPendingFrame(compositeTime, FenceTime::NO_FENCE), Duration::zero());
++    fences.front().second->signalForTest(2000);
++    EXPECT_EQ(tracker.trackPendingFrame(compositeTime, FenceTime::NO_FENCE), Duration::fromNs(1000));
++}
++
+ TEST(PresentLatencyTrackerTest, tracksPendingFrames) {
+     PresentLatencyTracker tracker;
+ 

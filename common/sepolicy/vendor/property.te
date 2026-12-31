@@ -1,0 +1,13 @@
+vendor_internal_prop(vendor_sensors_prop)
+
+# Codec2 component selection and instance limits, read by vendor codec service.
+vendor_internal_prop(vendor_max3pro_codec_prop)
+# Graphics libraries run in both framework and application processes.
+vendor_restricted_prop(vendor_max3pro_graphics_prop)
+
+# ---- handheld ----
+# persist.vendor.max3pro.* / vendor.max3pro.*: vendor-side handheld state
+# (vendor.max3pro.ext_ram.active, set by init.g12b.handheld.rc and read by
+# Handheld Settings). The settings themselves are persist.sys.max3pro.*
+# (max3pro_handheld_prop, sepolicy/public).
+vendor_public_prop(vendor_max3pro_prop)

@@ -1,0 +1,519 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] media: meson: venc: H.264 encoder fixes for Android
+
+- Honour the client's NV12 stride and coded height.
+- Sync imported DMA-bufs around CPU and engine access. Stale cache lines replaced the engine's
+  output, and about half of all Android recordings started with a broken frame.
+- Rate control: each IDR lowered the QP by 4 for good, so a stream soon ran at QP 2-4 whatever
+  the bitrate. Derive the QPs from the starting QP, and apply bitrate and frame-rate changes
+  while streaming. Compute the per-block target in 64 bits, as it could overflow.
+- Allow GOP_SIZE 0: only the first frame and forced key frames are IDRs. Android places key
+  frames itself. Needs v4l2_codec2 patch 0005.
+- Mark the last buffer after ENC_CMD_STOP, so Codec2 sees the end of the stream.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/drivers/staging/media/meson/vdec/hcodec.c b/drivers/staging/media/meson/vdec/hcodec.c
+index 747d5df3c..59b7d802b 100644
+--- a/drivers/staging/media/meson/vdec/hcodec.c
++++ b/drivers/staging/media/meson/vdec/hcodec.c
+@@ -2014,6 +2014,50 @@ void hcodec_compute_block_dims(struct amvenc_ctx *ctx)
+ 	ctx->block_h_n = DIV_ROUND_UP(mb_h, ctx->block_h);
+ }
+ 
++/*
++ * Per-block target sizes at offset 0x800 of the CBR buffer (uniform
++ * distribution of ctx->target_bits).  Leaves the QP ladder alone, so it
++ * can be rewritten mid-stream without disturbing the firmware's tbl_id.
++ */
++static void hcodec_fill_cbr_targets(struct amvenc_ctx *ctx)
++{
++	void *cbr_base = ctx->sub_vaddr[HCODEC_SUB_CBR];
++	u16 *block_tbl;
++	u32 total_blocks, target_per_block;
++	int i;
++
++	block_tbl = (u16 *)((u8 *)cbr_base + HCODEC_CBR_TABLE_SIZE);
++	total_blocks = (u32)ctx->block_w_n * ctx->block_h_n;
++	if (total_blocks && ctx->target_bits)
++		target_per_block = div_u64((u64)ctx->target_bits * 32,
++					   total_blocks);
++	else
++		target_per_block = 0;
++
++	/*
++	 * GXL (CAVLC gxl_h264_enc.bin) even-MB-width workaround.  When the
++	 * frame width in macroblocks is EVEN and the per-block CBR targets
++	 * are non-zero, the GXL firmware's per-block long-term rate
++	 * adjustment hard-wedges the VLC/QDCT/MC reconstruction pipeline
++	 * mid-frame: VLC_MB_INFO freezes ~2/3 down (e.g. mb=(62,28) of
++	 * (79,44) at 1280x720), ENCODER_STATUS stays at the "5" preamble
++	 * marker, and every frame hits "encode timeout status=0x5".
++	 * A/B-proven on aml-s905x-cc-v2: zeroing the per-block targets
++	 * (identical to frame_level_rate_control_enable=0) lets even mb_w
++	 * complete; odd mb_w and the G12A+ CABAC firmware are unaffected
++	 * (they never wedge).  The AMRISC firmware is a black box, so fall
++	 * back to frame-level rate control (hcodec_rc_update adjusts the
++	 * picture QP per frame) for this case -- GXL per-block CBR is a
++	 * coarse, marginal feature anyway (KI-111).  See
++	 * encoder/hcodec/todo.md "GXL H.264 encode status=0x5".
++	 */
++	if (hcodec_gxl_even_mbw(ctx))
++		target_per_block = 0;
++
++	for (i = 0; i < (int)total_blocks && i < CBR_TARGET_BITS_TBL_SZ; i++)
++		block_tbl[i] = min_t(u32, target_per_block, 0xffff);
++}
++
+ /*
+  * Fill the CBR QP lookup table and per-block target sizes in DMA buffer.
+  * Layout: 16 entries × 128 bytes (QP tables) at offset 0,
+@@ -2023,9 +2067,7 @@ static void hcodec_fill_cbr_table(struct amvenc_ctx *ctx)
+ {
+ 	void *cbr_base = ctx->sub_vaddr[HCODEC_SUB_CBR];
+ 	u8 *tbl;
+-	u16 *block_tbl;
+-	u32 qp_base, qp_val;
+-	u32 total_blocks, target_per_block;
++	u32 qp_val;
+ 	int i, j;
+ 
+ 	memset(cbr_base, 0, HCODEC_CBR_INFO_SIZE);
+@@ -2068,36 +2110,7 @@ static void hcodec_fill_cbr_table(struct amvenc_ctx *ctx)
+ 		((u16 *)(tbl + 108))[1] = CBR_MAGIC_1;
+ 	}
+ 
+-	/* Per-block target sizes at offset 0x800 (uniform distribution) */
+-	block_tbl = (u16 *)((u8 *)cbr_base + HCODEC_CBR_TABLE_SIZE);
+-	total_blocks = (u32)ctx->block_w_n * ctx->block_h_n;
+-	if (total_blocks && ctx->target_bits)
+-		target_per_block = (ctx->target_bits * 32) / total_blocks;
+-	else
+-		target_per_block = 0;
+-
+-	/*
+-	 * GXL (CAVLC gxl_h264_enc.bin) even-MB-width workaround.  When the
+-	 * frame width in macroblocks is EVEN and the per-block CBR targets
+-	 * are non-zero, the GXL firmware's per-block long-term rate
+-	 * adjustment hard-wedges the VLC/QDCT/MC reconstruction pipeline
+-	 * mid-frame: VLC_MB_INFO freezes ~2/3 down (e.g. mb=(62,28) of
+-	 * (79,44) at 1280x720), ENCODER_STATUS stays at the "5" preamble
+-	 * marker, and every frame hits "encode timeout status=0x5".
+-	 * A/B-proven on aml-s905x-cc-v2: zeroing the per-block targets
+-	 * (identical to frame_level_rate_control_enable=0) lets even mb_w
+-	 * complete; odd mb_w and the G12A+ CABAC firmware are unaffected
+-	 * (they never wedge).  The AMRISC firmware is a black box, so fall
+-	 * back to frame-level rate control (hcodec_rc_update adjusts the
+-	 * picture QP per frame) for this case -- GXL per-block CBR is a
+-	 * coarse, marginal feature anyway (KI-111).  See
+-	 * encoder/hcodec/todo.md "GXL H.264 encode status=0x5".
+-	 */
+-	if (hcodec_gxl_even_mbw(ctx))
+-		target_per_block = 0;
+-
+-	for (i = 0; i < (int)total_blocks && i < CBR_TARGET_BITS_TBL_SZ; i++)
+-		block_tbl[i] = min_t(u32, target_per_block, 0xffff);
++	hcodec_fill_cbr_targets(ctx);
+ }
+ 
+ /*
+@@ -2110,6 +2123,9 @@ void hcodec_rc_init(struct amvenc_ctx *ctx, u32 fps)
+ 	if (!fps)
+ 		fps = 30;
+ 
++	ctx->rc_fps = fps;
++	ctx->rc_bitrate = ctx->bitrate;
++
+ 	if (ctx->rc_enable && ctx->bitrate) {
+ 		ctx->target_bits = ctx->bitrate / fps;
+ 		ctx->last_frame_bits = 0;
+@@ -2155,6 +2171,7 @@ void hcodec_rc_init(struct amvenc_ctx *ctx, u32 fps)
+ 	/* GXL even-mb_w: keep QP out of the pipeline-wedge range (see above). */
+ 	if (hcodec_gxl_even_mbw(ctx) && ctx->qp < HCODEC_GXL_EVEN_QP_FLOOR)
+ 		ctx->qp = HCODEC_GXL_EVEN_QP_FLOOR;
++	ctx->rc_base_qp = ctx->qp;
+ 
+ 	/*
+ 	 * Sync quant tables to current QP.  The QDCT hardware reads these
+@@ -2186,9 +2203,26 @@ void hcodec_rc_init(struct amvenc_ctx *ctx, u32 fps)
+  */
+ void hcodec_rc_get_qp(struct amvenc_ctx *ctx, bool idr)
+ {
++	u32 fps, bitrate, qp;
++
+ 	if (!ctx->rc_enable || !ctx->target_bits)
+ 		return;
+ 
++	/*
++	 * Apply bitrate and frame-rate changes made while streaming. Rewrite
++	 * only the per-block targets: the QP ladder and base QP stay, so the
++	 * firmware's tbl_id walk is not reset (see below). Called under
++	 * hw_lock with the engine idle.
++	 */
++	fps = READ_ONCE(ctx->fps) ?: 30;
++	bitrate = READ_ONCE(ctx->bitrate);
++	if (bitrate && (fps != ctx->rc_fps || bitrate != ctx->rc_bitrate)) {
++		ctx->rc_fps = fps;
++		ctx->rc_bitrate = bitrate;
++		ctx->target_bits = bitrate / fps;
++		hcodec_fill_cbr_targets(ctx);
++	}
++
+ 	/*
+ 	 * Firmware RE (2026-04-06): the AMRISC firmware manages CBR
+ 	 * autonomously.  It overwrites the driver's quant table SRAM
+@@ -2208,17 +2242,26 @@ void hcodec_rc_get_qp(struct amvenc_ctx *ctx, bool idr)
+ 	 * This only affects QDCT_Q_QUANT_I (slice header QP) and
+ 	 * quant tables for the initial hardware setup before firmware
+ 	 * takes over via CBR table.
++	 *
++	 * Derive both QPs from rc_base_qp, the CBR table's centre.  The
++	 * old code lowered ctx->qp in place and never restored it, so
++	 * every IDR took another 4 off and the whole stream ended at QP
++	 * 2-4 (screenrecord: 6 after the first IDR, 2 after the second).
+ 	 */
+-	if (idr && ctx->qp > 4) {
+-		u32 idr_qp = ctx->qp - 4;
++	qp = ctx->rc_base_qp;
++	if (idr && qp > 4) {
++		qp -= 4;
+ 
+ 		/*
+ 		 * GXL even-mb_w: the -4 IDR budget pushes the QP into the
+ 		 * pipeline-wedge range; hold it at the working-range floor.
+ 		 */
+-		if (hcodec_gxl_even_mbw(ctx) && idr_qp < HCODEC_GXL_EVEN_QP_FLOOR)
+-			idr_qp = HCODEC_GXL_EVEN_QP_FLOOR;
+-		ctx->qp = clamp_t(u32, idr_qp, 0, 51);
++		if (hcodec_gxl_even_mbw(ctx) && qp < HCODEC_GXL_EVEN_QP_FLOOR)
++			qp = HCODEC_GXL_EVEN_QP_FLOOR;
++	}
++	qp = min_t(u32, qp, 51);
++	if (qp != ctx->qp) {
++		ctx->qp = qp;
+ 		hcodec_update_quant_tables(ctx, ctx->qp);
+ 	}
+ }
+diff --git a/drivers/staging/media/meson/vdec/hcodec.h b/drivers/staging/media/meson/vdec/hcodec.h
+index f3b935154..5e29471de 100644
+--- a/drivers/staging/media/meson/vdec/hcodec.h
++++ b/drivers/staging/media/meson/vdec/hcodec.h
+@@ -103,6 +103,7 @@ struct amvenc_ctx {
+ 	struct v4l2_fh fh;
+ 	struct amvdec_core *core;
+ 	struct v4l2_ctrl_handler ctrl_handler;
++	struct mutex drain_lock;
+ 
+ 	/* Encoding parameters */
+ 	u32 width;
+@@ -188,6 +189,9 @@ struct amvenc_ctx {
+ 	u32 target_bits;	/* bits per frame */
+ 	u32 last_frame_bits;	/* actual bits of previous frame */
+ 	u32 fps;		/* frame rate from VIDIOC_S_PARM, default 30 */
++	u32 rc_base_qp;		/* P-frame QP chosen by hcodec_rc_init */
++	u32 rc_fps;		/* fps behind target_bits */
++	u32 rc_bitrate;		/* bitrate behind target_bits */
+ 
+ 	/* Multi-slice */
+ 	u32 slice_max_mb;	/* max MBs per slice, 0 = single slice */
+diff --git a/drivers/staging/media/meson/vdec/venc.c b/drivers/staging/media/meson/vdec/venc.c
+index ebe365cd0..56339c18d 100644
+--- a/drivers/staging/media/meson/vdec/venc.c
++++ b/drivers/staging/media/meson/vdec/venc.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/dma-buf.h>
+ #include <linux/interrupt.h>
+ #include <linux/log2.h>
+ #include <linux/sizes.h>
+@@ -251,6 +252,7 @@ static int amvenc_open(struct file *file)
+ 		return -ENOMEM;
+ 
+ 	ctx->core = core;
++	mutex_init(&ctx->drain_lock);
+ 	v4l2_fh_init(&ctx->fh, core->vdev_enc);
+ 
+ 	ret = v4l2_ctrl_handler_init(&ctx->ctrl_handler, 17);
+@@ -260,10 +262,10 @@ static int amvenc_open(struct file *file)
+ 	/* Generic GOP size (ffmpeg -g); aliased to I_PERIOD in s_ctrl. */
+ 	v4l2_ctrl_new_std(&ctx->ctrl_handler, &amvenc_ctrl_ops,
+ 			  V4L2_CID_MPEG_VIDEO_GOP_SIZE,
+-			  1, 300, 1, 12);
++			  0, 300, 1, 12);
+ 	v4l2_ctrl_new_std(&ctx->ctrl_handler, &amvenc_ctrl_ops,
+ 			  V4L2_CID_MPEG_VIDEO_H264_I_PERIOD,
+-			  1, 300, 1, 12);
++			  0, 300, 1, 12);
+ 	v4l2_ctrl_new_std(&ctx->ctrl_handler, &amvenc_ctrl_ops,
+ 			  V4L2_CID_MPEG_VIDEO_H264_MIN_QP,
+ 			  0, 51, 1, HCODEC_DEFAULT_QP);
+@@ -580,6 +582,8 @@ static int amvenc_try_fmt_out(struct file *file, void *priv,
+ 	switch (pix->pixelformat) {
+ 	case V4L2_PIX_FMT_NV12M:
+ 	case V4L2_PIX_FMT_NV21M:
++		bpl = ALIGN(clamp_t(u32, pix->plane_fmt[0].bytesperline,
++				   w, max_w), 32);
+ 		pix->num_planes = 2;
+ 		pix->plane_fmt[0].bytesperline = bpl;
+ 		pix->plane_fmt[0].sizeimage = bpl * h;
+@@ -620,6 +624,8 @@ static int amvenc_try_fmt_out(struct file *file, void *priv,
+ 		pix->plane_fmt[0].sizeimage = bpl * 4 * h;
+ 		break;
+ 	default: /* NV12, NV21 */
++		bpl = ALIGN(clamp_t(u32, pix->plane_fmt[0].bytesperline,
++				   w, max_w), 32);
+ 		pix->num_planes = 1;
+ 		pix->plane_fmt[0].bytesperline = bpl;
+ 		pix->plane_fmt[0].sizeimage = bpl * h * 3 / 2;
+@@ -925,6 +931,20 @@ static int amvenc_g_parm(struct file *file, void *fh,
+ 	return 0;
+ }
+ 
++static int amvenc_encoder_cmd(struct file *file, void *priv,
++			     struct v4l2_encoder_cmd *cmd)
++{
++	struct amvenc_ctx *ctx = file_to_ctx(file);
++	int ret;
++
++	/* Serialize the STOP snapshot with removal of a completed frame. */
++	mutex_lock(&ctx->drain_lock);
++	ret = v4l2_m2m_encoder_cmd(file, ctx->fh.m2m_ctx, cmd);
++	mutex_unlock(&ctx->drain_lock);
++
++	return ret;
++}
++
+ static const struct v4l2_ioctl_ops amvenc_ioctl_ops = {
+ 	.vidioc_querycap = amvenc_querycap,
+ 
+@@ -957,7 +977,7 @@ static const struct v4l2_ioctl_ops amvenc_ioctl_ops = {
+ 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
+ 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
+ 
+-	.vidioc_encoder_cmd = v4l2_m2m_ioctl_encoder_cmd,
++	.vidioc_encoder_cmd = amvenc_encoder_cmd,
+ 	.vidioc_try_encoder_cmd = v4l2_m2m_ioctl_try_encoder_cmd,
+ 
+ 	.vidioc_subscribe_event = amvenc_subscribe_event,
+@@ -1018,12 +1038,31 @@ static int amvenc_buf_prepare(struct vb2_buffer *vb)
+ 	return 0;
+ }
+ 
++static void amvenc_last_buffer_done(struct amvenc_ctx *ctx,
++				    struct vb2_v4l2_buffer *dst_buf)
++{
++	static const struct v4l2_event eos_event = { .type = V4L2_EVENT_EOS };
++
++	v4l2_m2m_last_buffer_done(ctx->fh.m2m_ctx, dst_buf);
++	v4l2_event_queue_fh(&ctx->fh, &eos_event);
++}
++
+ static void amvenc_buf_queue(struct vb2_buffer *vb)
+ {
+ 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
+ 	struct amvenc_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+ 
+-	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
++	mutex_lock(&ctx->drain_lock);
++	if (V4L2_TYPE_IS_CAPTURE(vb->type) &&
++	    vb2_is_streaming(vb->vb2_queue) &&
++	    v4l2_m2m_dst_buf_is_last(ctx->fh.m2m_ctx)) {
++		vb2_set_plane_payload(vb, 0, 0);
++		vbuf->sequence = ctx->sequence_cap;
++		amvenc_last_buffer_done(ctx, vbuf);
++	} else {
++		v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
++	}
++	mutex_unlock(&ctx->drain_lock);
+ }
+ 
+ static int amvenc_start_streaming(struct vb2_queue *q, unsigned int count)
+@@ -1349,6 +1388,50 @@ static int amvenc_queue_init(void *priv, struct vb2_queue *src_vq,
+ 	return vb2_queue_init(dst_vq);
+ }
+ 
++/*
++ * CPU cache maintenance for imported DMA-bufs. videobuf2 syncs an imported
++ * buffer only at its first QBUF.
++ *
++ * The H.264 and JPEG completions edit the bitstream with the CPU, so they have
++ * to invalidate it first, or stale cache lines replace the engine's output. A
++ * source filled by the CPU has to be written back before the engine reads it.
++ *
++ * MMAP buffers don't need this. @for_cpu selects begin (before the CPU reads)
++ * or end (before a device reads).
++ */
++static void amvenc_sync_dmabuf(struct vb2_buffer *vb, bool for_cpu,
++			       enum dma_data_direction dir)
++{
++	unsigned int i;
++
++	if (vb->memory != VB2_MEMORY_DMABUF)
++		return;
++
++	for (i = 0; i < vb->num_planes; i++) {
++		struct dma_buf *dbuf = vb->planes[i].dbuf;
++
++		if (!dbuf || vb->planes[i].dbuf_duplicated)
++			continue;
++		if (for_cpu)
++			dma_buf_begin_cpu_access(dbuf, dir);
++		else
++			dma_buf_end_cpu_access(dbuf, dir);
++	}
++}
++
++static void amvenc_frame_done(struct amvenc_ctx *ctx,
++			      struct vb2_v4l2_buffer *src_buf,
++			      struct vb2_v4l2_buffer *dst_buf)
++{
++	lockdep_assert_held(&ctx->drain_lock);
++
++	v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_DONE);
++	if (v4l2_m2m_is_last_draining_src_buf(ctx->fh.m2m_ctx, src_buf))
++		amvenc_last_buffer_done(ctx, dst_buf);
++	else
++		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_DONE);
++}
++
+ /*
+  * H.264 frame completion: copy bitstream output, update state.
+  * Called from both interrupt (threaded ISR) and poll paths.
+@@ -1359,6 +1442,7 @@ static void amvenc_h264_complete(struct amvdec_core *core,
+ 	struct vb2_v4l2_buffer *src_buf, *dst_buf;
+ 	u32 total_bytes;
+ 
++	mutex_lock(&ctx->drain_lock);
+ 	src_buf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+ 	dst_buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+ 
+@@ -1378,6 +1462,7 @@ static void amvenc_h264_complete(struct amvdec_core *core,
+ 		void *dst = vb2_plane_vaddr(&dst_buf->vb2_buf, 0);
+ 		u32 hdr_len = ctx->h264_hdr_len;
+ 
++		amvenc_sync_dmabuf(&dst_buf->vb2_buf, true, DMA_BIDIRECTIONAL);
+ 		if (dst) {
+ 			/*
+ 			 * Zero-copy: VLC data is already in the CAPTURE buffer
+@@ -1411,6 +1496,8 @@ static void amvenc_h264_complete(struct amvdec_core *core,
+ 					is_idr, ctx->qp);
+ 			}
+ 		}
++		/* The client or a hardware decoder reads it next. */
++		amvenc_sync_dmabuf(&dst_buf->vb2_buf, false, DMA_BIDIRECTIONAL);
+ 
+ 		vb2_set_plane_payload(&dst_buf->vb2_buf, 0,
+ 				     hdr_len + total_bytes);
+@@ -1438,9 +1525,9 @@ static void amvenc_h264_complete(struct amvdec_core *core,
+ 	src_buf->sequence = ctx->sequence_out++;
+ 	dst_buf->sequence = ctx->sequence_cap++;
+ 
+-	v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_DONE);
+-	v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_DONE);
++	amvenc_frame_done(ctx, src_buf, dst_buf);
+ finish:
++	mutex_unlock(&ctx->drain_lock);
+ 	v4l2_m2m_job_finish(core->m2m_enc, ctx->fh.m2m_ctx);
+ }
+ 
+@@ -1497,8 +1584,9 @@ static void amvenc_device_run(void *priv)
+ 	}
+ 	src_vb = &src_buf->vb2_buf;
+ 
++	/* gop_size 0: no periodic IDR, only the first and forced ones. */
+ 	idr = (ctx->frames_since_idr == 0) ||
+-	      (ctx->frames_since_idr >= ctx->gop_size) ||
++	      (ctx->gop_size && ctx->frames_since_idr >= ctx->gop_size) ||
+ 	      ctx->force_keyframe;
+ 
+ 	if (idr) {
+@@ -1523,6 +1611,7 @@ static void amvenc_device_run(void *priv)
+ 	switch (ctx->src_fmt.pixelformat) {
+ 	case V4L2_PIX_FMT_NV12M:
+ 	case V4L2_PIX_FMT_NV21M:
++		canvas_w = ctx->src_fmt.plane_fmt[0].bytesperline;
+ 		y_addr = vb2_dma_contig_plane_dma_addr(src_vb, 0) +
+ 			 src_vb->planes[0].data_offset;
+ 		uv_addr = vb2_dma_contig_plane_dma_addr(src_vb, 1) +
+@@ -1545,8 +1634,9 @@ static void amvenc_device_run(void *priv)
+ 		uv_addr = 0; /* single-plane packed format */
+ 		break;
+ 	default: /* NV12, NV21 single-planar */
++		canvas_w = ctx->src_fmt.plane_fmt[0].bytesperline;
+ 		y_addr = vb2_dma_contig_plane_dma_addr(src_vb, 0);
+-		uv_addr = y_addr + canvas_w * ctx->height;
++		uv_addr = y_addr + canvas_w * ctx->src_fmt.height;
+ 		break;
+ 	}
+ 
+@@ -1561,6 +1651,15 @@ static void amvenc_device_run(void *priv)
+ 
+ 	dst_buf->vb2_buf.timestamp = src_buf->vb2_buf.timestamp;
+ 
++	/*
++	 * Write back what the CPU left dirty in either buffer (pixels a
++	 * client drew or converted, a header the client wrote into the
++	 * bitstream buffer last time) so that no eviction lands on top of the
++	 * engine's reads or writes.  See amvenc_sync_dmabuf().
++	 */
++	amvenc_sync_dmabuf(src_vb, false, DMA_TO_DEVICE);
++	amvenc_sync_dmabuf(&dst_buf->vb2_buf, false, DMA_FROM_DEVICE);
++
+ 	mutex_lock(&core->hw_lock);
+ 	reinit_completion(&core->enc_done);
+ 
+@@ -1808,6 +1907,7 @@ static void amvenc_device_run(void *priv)
+ 		if (is_jpeg) {
+ 			u32 total_bytes;
+ 
++			mutex_lock(&ctx->drain_lock);
+ 			src_buf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+ 			dst_buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+ 
+@@ -1816,6 +1916,7 @@ static void amvenc_device_run(void *priv)
+ 					v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
+ 				if (dst_buf)
+ 					v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_ERROR);
++				mutex_unlock(&ctx->drain_lock);
+ 				v4l2_m2m_job_finish(core->m2m_enc, ctx->fh.m2m_ctx);
+ 				complete(&core->enc_run_done);
+ 				return;
+@@ -1828,6 +1929,8 @@ static void amvenc_device_run(void *priv)
+ 			    vb2_plane_size(&dst_buf->vb2_buf, 0)) {
+ 				void *dst = vb2_plane_vaddr(&dst_buf->vb2_buf, 0);
+ 
++				amvenc_sync_dmabuf(&dst_buf->vb2_buf, true,
++						   DMA_BIDIRECTIONAL);
+ 				if (dst) {
+ 					/*
+ 					 * Zero-copy: scan data is already in
+@@ -1858,6 +1961,8 @@ static void amvenc_device_run(void *priv)
+ 				} else {
+ 					vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
+ 				}
++				amvenc_sync_dmabuf(&dst_buf->vb2_buf, false,
++						   DMA_BIDIRECTIONAL);
+ 			} else {
+ 				vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
+ 			}
+@@ -1866,8 +1971,8 @@ static void amvenc_device_run(void *priv)
+ 			src_buf->sequence = ctx->sequence_out++;
+ 			dst_buf->sequence = ctx->sequence_cap++;
+ 
+-			v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_DONE);
+-			v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_DONE);
++			amvenc_frame_done(ctx, src_buf, dst_buf);
++			mutex_unlock(&ctx->drain_lock);
+ 			v4l2_m2m_job_finish(core->m2m_enc, ctx->fh.m2m_ctx);
+ 		} else {
+ 			amvenc_h264_complete(core, ctx, idr);
+@@ -2027,3 +2132,5 @@ void amvenc_cleanup(struct amvdec_core *core)
+ 	 */
+ 	core->vdev_enc = NULL;
+ }
++
++MODULE_IMPORT_NS("DMA_BUF");

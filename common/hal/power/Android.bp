@@ -1,0 +1,36 @@
+// Power HAL for the Amlogic G12B handhelds: input/launch boosts, Battery
+// Saver caps and ADPF hint sessions (games, HWUI, SurfaceFlinger), all as
+// utilization clamps so they stack with the Handheld Settings profiles.
+// See Power.cpp.
+package {
+    default_applicable_licenses: ["device_amlogic_common_license"],
+}
+
+cc_binary {
+    name: "android.hardware.power-service.g12b",
+    defaults: ["android.hardware.power-ndk_shared"],
+    relative_install_path: "hw",
+    init_rc: ["power-g12b.rc"],
+    vintf_fragments: ["power-g12b.xml"],
+    vendor: true,
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+    shared_libs: [
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libcutils",
+        "libfmq",
+        "liblog",
+        "libutils",
+    ],
+    srcs: [
+        "main.cpp",
+        "Power.cpp",
+        "PowerHintSession.cpp",
+        "Uclamp.cpp",
+    ],
+}

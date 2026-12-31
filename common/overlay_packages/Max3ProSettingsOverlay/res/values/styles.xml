@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright (C) 2006 The Android Open Source Project
+     SPDX-License-Identifier: Apache-2.0
+
+     From the Rockchip handheld trees (HandheldSettingsOverlay): a smaller,
+     centred search bar text, so "Search settings" fits the 480 dp-wide
+     screen at density 178.
+-->
+<resources>
+    <style name="TextAppearance.SearchBar" parent="@*android:style/TextAppearance.Material.Widget.Toolbar.Subtitle">
+        <item name="android:textSize">16dp</item>
+        <item name="android:layout_gravity">center</item>
+    </style>
+</resources>

@@ -1,0 +1,94 @@
+From: Max 3 Pro device tree <max3pro@localhost>
+Subject: [PATCH] clk: meson: g12: keep the VIU2 and CPU clocks running
+
+Fixes for two freezes:
+
+- fclk_div5: VIU2 runs from it, but the clock framework doesn't know. The first GPU
+  frequency change away from 400 MHz turned it off, and with HDMI connected the SoC froze.
+  Mark it critical, like fclk_div3.
+- CPU clusters: U-Boot leaves the A73 cluster on cpub_clk_dyn1, which the driver uses as a
+  parking clock. The first rate below 1 GHz switched it while the CPUs were running from it,
+  and the board panicked or froze. Move both clusters to dyn0 at probe. Tested with a
+  30-minute load and 161582 A73 rate changes.
+
+Signed-off-by: Max 3 Pro device tree <max3pro@localhost>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/drivers/clk/meson/g12a.c b/drivers/clk/meson/g12a.c
+index 8e9640d57..02ef82ae1 100644
+--- a/drivers/clk/meson/g12a.c
++++ b/drivers/clk/meson/g12a.c
+@@ -969,6 +969,13 @@ static struct clk_regmap g12a_fclk_div5 = {
+ 			&g12a_fclk_div5_div.hw
+ 		},
+ 		.num_parents = 1,
++		/*
++		 * The VIU2 clock is fclk_div5 / 2, set by the DRM driver with
++		 * a plain register write, so the clock framework sees no user.
++		 * When the Mali clock left 400 MHz the gate closed, and the
++		 * next VIU2 access froze the SoC.
++		 */
++		.flags = CLK_IS_CRITICAL,
+ 	},
+ };
+ 
+@@ -5600,6 +5607,40 @@ static int g12a_dvfs_setup_common(struct device *dev, struct clk_hw **hws)
+ 	return 0;
+ }
+ 
++/*
++ * U-Boot can leave a cluster running from the parking branch (cpu_clk_dyn1).
++ * The dyn0 notifier would then switch a live clock and crash the CPU. Copy the
++ * parking setup to dyn0 and move over before any notifier is registered.
++ */
++static void g12a_cpu_clk_leave_parking(struct device *dev, const char *name,
++				       struct clk_hw *dyn, struct clk_hw *dyn0,
++				       struct clk_hw *dyn0_sel,
++				       struct clk_hw *dyn1,
++				       struct clk_hw *dyn1_sel)
++{
++	struct clk_hw *src;
++
++	if (clk_hw_get_parent(dyn) != dyn1)
++		return;
++
++	if (clk_hw_get_parent(dyn1) != dyn1_sel) {
++		dev_warn(dev, "%s: running from a divided parking clock\n", name);
++		return;
++	}
++
++	src = clk_hw_get_parent(dyn1_sel);
++	if (!src || clk_hw_set_parent(dyn0_sel, src) ||
++	    clk_hw_set_parent(dyn0, dyn0_sel)) {
++		dev_warn(dev, "%s: could not set up cpu_clk_dyn0\n", name);
++		return;
++	}
++
++	clk_hw_set_parent(dyn, dyn0);
++	udelay(100);
++	dev_info(dev, "%s: moved off the parking clock (%s, %lu Hz)\n", name,
++		 clk_hw_get_name(src), clk_hw_get_rate(dyn));
++}
++
+ static int g12b_dvfs_setup(struct platform_device *pdev)
+ {
+ 	struct clk_hw **hws = g12b_hw_clks;
+@@ -5608,6 +5649,17 @@ static int g12b_dvfs_setup(struct platform_device *pdev)
+ 	struct clk_hw *xtal;
+ 	int ret;
+ 
++	g12a_cpu_clk_leave_parking(dev, "cpu_clk", &g12a_cpu_clk_dyn.hw,
++				   &g12a_cpu_clk_dyn0.hw,
++				   &g12a_cpu_clk_dyn0_sel.hw,
++				   &g12a_cpu_clk_dyn1.hw,
++				   &g12a_cpu_clk_dyn1_sel.hw);
++	g12a_cpu_clk_leave_parking(dev, "cpub_clk", &g12b_cpub_clk_dyn.hw,
++				   &g12b_cpub_clk_dyn0.hw,
++				   &g12b_cpub_clk_dyn0_sel.hw,
++				   &g12b_cpub_clk_dyn1.hw,
++				   &g12b_cpub_clk_dyn1_sel.hw);
++
+ 	ret = g12a_dvfs_setup_common(dev, hws);
+ 	if (ret)
+ 		return ret;

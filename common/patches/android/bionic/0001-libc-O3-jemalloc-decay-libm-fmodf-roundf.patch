@@ -1,0 +1,343 @@
+# Project: bionic
+# Group: perf
+# Label: libc and libm built with -O3, jemalloc purge decay 1 s -> 5 s, faster fmodf/roundf (losrock)
+# Source: losrock patches (Miyoo Flip), trimmed to the parts that fit the Max 3 Pro
+# Files:
+#   libc/Android.bp
+#   libc/bionic/jemalloc_wrapper.cpp
+#   libm/upstream-freebsd/lib/msun/src/e_fmodf.c
+#   libm/upstream-freebsd/lib/msun/src/math_private.h
+#   libm/upstream-freebsd/lib/msun/src/s_roundf.c
+#
+diff --git a/libc/Android.bp b/libc/Android.bp
+index efba83b..63f5868 100644
+--- a/libc/Android.bp
++++ b/libc/Android.bp
+@@ -21,6 +21,7 @@ license {
+ 
+ libc_common_flags = [
+     "-D_LIBC=1",
++    "-O3",
+     "-Wall",
+     "-Wextra",
+     "-Wunused",
+@@ -57,6 +58,7 @@ cc_defaults {
+         "-DUSE_SCUDO",
+     ],
+     asflags: libc_common_flags,
++    ldflags: ["-Wl,-O3"],
+     conlyflags: ["-std=gnu99"],
+     cppflags: [],
+     include_dirs: [
+diff --git a/libc/bionic/jemalloc_wrapper.cpp b/libc/bionic/jemalloc_wrapper.cpp
+index 4178703..438a161 100644
+--- a/libc/bionic/jemalloc_wrapper.cpp
++++ b/libc/bionic/jemalloc_wrapper.cpp
+@@ -82,7 +82,7 @@ int je_mallopt(int param, int value) {
+       // sufficiently large number that essentially disables the decay timer.
+       decay_time_ms = 10000000;
+     } else if (value) {
+-      decay_time_ms = 1000;
++      decay_time_ms = 5000;
+     } else {
+       decay_time_ms = 0;
+     }
+diff --git a/libm/upstream-freebsd/lib/msun/src/e_fmodf.c b/libm/upstream-freebsd/lib/msun/src/e_fmodf.c
+index ada969d..2372a3c 100644
+--- a/libm/upstream-freebsd/lib/msun/src/e_fmodf.c
++++ b/libm/upstream-freebsd/lib/msun/src/e_fmodf.c
+@@ -27,77 +27,139 @@ static const float one = 1.0, Zero[] = {0.0, -0.0,};
+ float
+ fmodf(float x, float y)
+ {
+-	int32_t hx, hy, hz, ix, iy, n, sx;
+-
+-	GET_FLOAT_WORD(hx,x);
+-	GET_FLOAT_WORD(hy,y);
+-	sx = hx&0x80000000;		/* sign of x */
+-	hx ^=sx;		/* |x| */
+-	hy &= 0x7fffffff;	/* |y| */
+-
+-    /* purge off exception values */
+-	if(hy==0||(hx>=0x7f800000)||		/* y=0,or x not finite */
+-	   (hy>0x7f800000))			/* or y is NaN */
+-	    return nan_mix_op(x, y, *)/nan_mix_op(x, y, *);
+-	if(hx<hy) return x;			/* |x|<|y| return x */
+-	if(hx==hy)
+-	    return Zero[(u_int32_t)sx>>31];	/* |x|=|y| return x*0*/
+-
+-    /* determine ix = ilogb(x) */
+-	if(hx<0x00800000)
+-	    ix = subnormal_ilogbf(hx);
+-	else
+-	    ix = (hx>>23)-127;
+-
+-    /* determine iy = ilogb(y) */
+-	if(hy<0x00800000)
+-	    iy = subnormal_ilogbf(hy);
+-	else
+-	    iy = (hy>>23)-127;
+-
+-    /* set up {hx,lx}, {hy,ly} and align y to x */
+-	if(ix >= -126)
+-	    hx = 0x00800000|(0x007fffff&hx);
+-	else {		/* subnormal x, shift x to normal */
+-	    n = -126-ix;
+-	    hx = hx<<n;
+-	}
+-	if(iy >= -126)
+-	    hy = 0x00800000|(0x007fffff&hy);
+-	else {		/* subnormal y, shift y to normal */
+-	    n = -126-iy;
+-	    hy = hy<<n;
+-	}
+-
+-    /* fix point fmod */
+-	n = ix - iy;
+-	while(n--) {
+-	    hz=hx-hy;
+-	    if(hz<0){hx = hx+hx;}
+-	    else {
+-	    	if(hz==0) 		/* return sign(x)*0 */
+-		    return Zero[(u_int32_t)sx>>31];
+-	    	hx = hz+hz;
+-	    }
+-	}
+-	hz=hx-hy;
+-	if(hz>=0) {hx=hz;}
+-
+-    /* convert back to floating value and restore the sign */
+-	if(hx==0) 			/* return sign(x)*0 */
+-	    return Zero[(u_int32_t)sx>>31];
+-	while(hx<0x00800000) {		/* normalize x */
+-	    hx = hx+hx;
+-	    iy -= 1;
+-	}
+-	if(iy>= -126) {		/* normalize output */
+-	    hx = ((hx-0x00800000)|((iy+127)<<23));
+-	    SET_FLOAT_WORD(x,hx|sx);
+-	} else {		/* subnormal output */
+-	    n = -126 - iy;
+-	    hx >>= n;
+-	    SET_FLOAT_WORD(x,hx|sx);
+-	    x *= one;		/* create necessary signal */
+-	}
+-	return x;		/* exact output */
++    uint32_t hx,hy,sx;
++    // ---------------------------------------------
++    // Extract raw 32-bit IEEE-754 words from x and y
++    // ---------------------------------------------
++    GET_FLOAT_WORD(hx, x);   // hx = bit-pattern(x)
++    GET_FLOAT_WORD(hy, y);   // hy = bit-pattern(y)
++
++    // Extract sign bit of x (bit 31)
++    sx = hx & 0x80000000u;
++
++    // Take absolute value of x by clearing sign bit
++    hx ^= sx;
++
++    // Take absolute value of y by clearing sign bit
++    hy &= ~0x80000000u;
++
++    // ----------------------------------------------------------
++    // Special cases:
++    // 1. y == 0 → invalid → return NaN
++    // 2. x is NaN or Inf (hx >= 0x7f800000)
++    // 3. y is NaN (hy > 0x7f800000)
++    // ----------------------------------------------------------
++
++    if (hx < hy)
++    {
++        /* If y is a NaN, return a NaN.  */
++        if (hy > 0x7F800000u)
++            return x * y;
++        return x;
++    }
++
++    /* Common case where exponents are close: |x/y| < 2^9, x not inf/NaN
++        and |x%y| not denormal.  */
++
++    int ex = hx >> 23;
++    int ey = hy >> 23;
++    int exp_diff = ex - ey;
++
++    if  (ey < ( 0x7F800000u >> 23) - 8
++                && ey > 23
++                && exp_diff <= 8)
++        {
++        uint32_t mx = (hx << 8) | 0x80000000u;
++        uint32_t my = (hy << 8) | 0x80000000u;
++
++        mx %= (my >> exp_diff);
++
++        if (mx == 0)
++        {
++            SET_FLOAT_WORD (x,sx);
++            return x;
++        }
++
++        int shift = __builtin_clz (mx);
++        ex -= shift + 1;
++        mx <<= shift;
++        mx = sx | (mx >> 8);
++        SET_FLOAT_WORD(x, (mx + ((uint32_t)ex << 23)));
++        return x;
++    }
++
++    if (hy == 0 || hx >= 0x7F800000u)
++    {
++        /* If x is a NaN, return a NaN.  */
++        if (hx > 0x7F800000u)
++            return x * y;
++
++        /* If x is an infinity or y is zero, return a NaN and set EDOM.  */
++        return ((x * y) / (x * y));                                                //Not setting EDOM
++    }
++    /* Special case, both x and y are denormal.  */
++    if (ex == 0)
++    {
++        //return asfloat (sx | hx % hy);
++        SET_FLOAT_WORD(x, (sx | hx % hy));
++        return x;
++    }
++
++    /* Extract normalized mantissas - hx is not denormal and hy != 0.  */
++    uint32_t mx = (hx & 0x007FFFFFu) | (0x007FFFFFu + 1);
++    uint32_t my = (hy & 0x007FFFFFu) | (0x007FFFFFu + 1);
++    int lead_zeros_my = 8;
++
++    ey--;
++    /* Special case for denormal y.  */
++    if (ey < 0)
++    {
++      my = hy;
++      ey = 0;
++      exp_diff--;
++      lead_zeros_my = __builtin_clz (my);
++    }
++
++    int tail_zeros_my = __builtin_ctz (my);
++    int sides_zeroes = lead_zeros_my + tail_zeros_my;
++
++    int right_shift = exp_diff < tail_zeros_my ? exp_diff : tail_zeros_my;
++    my >>= right_shift;
++    exp_diff -= right_shift;
++    ey += right_shift;
++
++    int left_shift = exp_diff < 8 ? exp_diff : 8;
++    mx <<= left_shift;
++    exp_diff -= left_shift;
++
++    mx %= my;
++
++    if (mx == 0)
++    {
++        SET_FLOAT_WORD(x,sx);
++        return x;
++    }
++
++    if (exp_diff == 0)
++    {
++        return make_float (mx, ey, sx);
++    }
++
++    /* Multiplication with the inverse is faster than repeated modulo.  */
++    uint32_t inv_hy = UINT32_MAX / my;
++    while (exp_diff > sides_zeroes) {
++        exp_diff -= sides_zeroes;
++        uint32_t hd = (mx * inv_hy) >> (32 - sides_zeroes);
++        mx <<= sides_zeroes;
++        mx -= hd * my;
++        while  (mx > my){
++            mx -= my;
++        }
++    }
++    uint32_t hd = (mx * inv_hy) >> (32 - exp_diff);
++    mx <<= exp_diff;
++    mx -= hd * my;
++    while (mx > my)
++        mx -= my;
++    return make_float (mx, ey, sx);
+ }
+diff --git a/libm/upstream-freebsd/lib/msun/src/math_private.h b/libm/upstream-freebsd/lib/msun/src/math_private.h
+index fbd84e2..dfbf0a5 100644
+--- a/libm/upstream-freebsd/lib/msun/src/math_private.h
++++ b/libm/upstream-freebsd/lib/msun/src/math_private.h
+@@ -227,6 +227,29 @@ do {								\
+   (d) = sf_u.value;						\
+ } while (0)
+ 
++
++/* Convert integer number X, unbiased exponent EP, and sign S to double:
++
++   result = X * 2^(EP+1 - exponent_bias)
++
++   NB: zero is not supported.  */
++static inline double
++make_float (uint32_t x, int ep, uint32_t s)
++{
++  int lz = __builtin_clz (x) - 8;
++  x <<= lz;
++  ep -= lz;
++
++  if(ep < 0 || x == 0)
++    {
++      x >>= -ep;
++      ep = 0;
++    }
++  float result_mk_float;
++  SET_FLOAT_WORD(result_mk_float, (s + x + (ep << 23)));
++  return result_mk_float;
++}
++
+ /*
+  * Get expsign and mantissa as 16 bit and 64 bit ints from an 80 bit long
+  * double.
+diff --git a/libm/upstream-freebsd/lib/msun/src/s_roundf.c b/libm/upstream-freebsd/lib/msun/src/s_roundf.c
+index 7c09e09..7979fad 100644
+--- a/libm/upstream-freebsd/lib/msun/src/s_roundf.c
++++ b/libm/upstream-freebsd/lib/msun/src/s_roundf.c
+@@ -32,22 +32,29 @@
+ float
+ roundf(float x)
+ {
+-	float t;
+-	uint32_t hx;
++	uint32_t hx, mask, round_bit;
++	int biased_e, shift;
+ 
+ 	GET_FLOAT_WORD(hx, x);
+-	if ((hx & 0x7fffffff) == 0x7f800000)
+-		return (x + x);
++	biased_e = (int)((hx >> 23) & 0xff);
+ 
+-	if (!(hx & 0x80000000)) {
+-		t = floorf(x);
+-		if (t - x <= -0.5F)
+-			t += 1;
+-		return (t);
+-	} else {
+-		t = floorf(-x);
+-		if (t + x <= -0.5F)
+-			t += 1;
+-		return (-t);
++	/* Hot path: 1 <= |x| < 2^23. */
++	if (biased_e > 126 && biased_e < 150) {
++		shift = 150 - biased_e;
++		round_bit = 1u << (shift - 1);
++		mask = ~((1u << shift) - 1);
++		hx = (hx + round_bit) & mask;
++		SET_FLOAT_WORD(x, hx);
++		return (x);
+ 	}
++
++	/* |x| < 1: round to signed 0 or signed 1. */
++	if (biased_e <= 126) {
++		hx = (hx & 0x80000000u) | (biased_e == 126 ? 0x3f800000u : 0u);
++		SET_FLOAT_WORD(x, hx);
++		return (x);
++	}
++
++	/* |x| >= 2^23 is already integral. Propagate NaNs. */
++	return (biased_e == 255) ? x + x : x;
+ }
